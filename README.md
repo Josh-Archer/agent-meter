@@ -153,9 +153,11 @@ forecast whether a quota will run out before its reset. Forecasting is
 
 Each refresh records one observation per `fresh` provider window: a
 timestamp, the remaining percentage, and the provider-supplied reset time.
-Nothing else is stored — no credentials, no raw provider payloads. An upward
-jump of 25 percentage points is treated as a quota reset and starts a fresh
-cycle, dropping older observations.
+Nothing else is stored — no credentials, no raw provider payloads. A quota
+reset starts a fresh cycle, dropping older observations. A reset is either the
+provider's previous `resets_at` passing with a later `resets_at` reported (so
+a reset after light use is caught), or, for providers with no reset time, an
+upward jump of 25 percentage points.
 
 Forecasts fit a line through the most recent observations and extrapolate to
 zero remaining, then compare against the provider's reset time:
