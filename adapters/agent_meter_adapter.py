@@ -112,7 +112,7 @@ def codex_window(name: str, payload: dict[str, Any]) -> dict[str, Any]:
     labels = {300: "5 hours", 10_080: "Weekly"}
     label = labels.get(duration, f"{duration} min" if isinstance(duration, int) else name.title())
     used = payload.get("usedPercent")
-    if not isinstance(used, (int, float)):
+    if not isinstance(used, (int, float)) or isinstance(used, bool) or not math.isfinite(used):
         raise ValueError(f"Codex {name} window has no usable percentage")
     reset_at, label_text = reset_label(payload.get("resetsAt"))
     result: dict[str, Any] = {

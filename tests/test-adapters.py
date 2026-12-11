@@ -362,6 +362,15 @@ def test_codex() -> None:
     assert [window["label"] for window in state["windows"]] == ["5 hours", "Weekly"]
 
 
+def test_codex_rejects_non_numeric_used_percent() -> None:
+    for bad in (True, False, float("nan"), float("inf"), float("-inf")):
+        try:
+            adapter.codex_window("primary", {"usedPercent": bad, "windowDurationMins": 300})
+        except ValueError:
+            continue
+        raise AssertionError(f"usedPercent={bad!r} should be rejected")
+
+
 def test_codex_rateLimitsByLimitId() -> None:
     state = adapter.normalize_codex({
         "rateLimitsByLimitId": {
@@ -2611,6 +2620,7 @@ if __name__ == "__main__":
     test_reset_calendar_and_timezone()
     test_copilot_reset_validity()
     test_codex()
+    test_codex_rejects_non_numeric_used_percent()
     test_codex_rateLimitsByLimitId()
     test_codex_hung_app_server_times_out()
     test_codex_hung_after_init_times_out()
