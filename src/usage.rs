@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const EVENT_SCHEMA: &str = "agent-meter.usage-event/v1";
 pub const REPORT_SCHEMA: &str = "agent-meter.usage-report/v1";
@@ -1543,9 +1543,17 @@ fn accept_loop(
             Ok((mut stream, _)) => {
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-                if let Some(request) = read_http_request(&mut stream) {
-                    let response = handle_request(&request, &tokens, &store);
-                    let _ = write_http_response(&mut stream, &response);
+                let deadline = Instant::now() + REQUEST_DEADLINE;
+                match read_http_request(&mut stream, deadline) {
+                    Ok(request) => {
+                        let response = handle_request(&request, &tokens, &store);
+                        let _ = write_http_response(&mut stream, &response);
+                    }
+                    Err(ReadError::Bad(msg)) => {
+                        let response = error_response(400, "Bad Request", msg, false);
+                        let _ = write_http_response(&mut stream, &response);
+                    }
+                    Err(ReadError::Drop) => {}
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => continue,
@@ -1672,39 +1680,87 @@ fn bearer_token(request: &HttpRequest) -> Option<&str> {
     }
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Option<HttpRequest> {
+/// Wall-clock budget for reading one whole request. A per-read timeout alone
+/// lets a client that drips one byte at a time hold the single accept loop.
+const REQUEST_DEADLINE: Duration = Duration::from_secs(5);
+
+enum ReadError {
+    /// Peer closed, timed out, or exceeded the deadline: drop silently.
+    Drop,
+    /// Well-formed enough to answer with a 400.
+    Bad(&'static str),
+}
+
+fn read_with_deadline(
+    stream: &mut TcpStream,
+    tmp: &mut [u8],
+    deadline: Instant,
+) -> std::result::Result<usize, ReadError> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(ReadError::Drop);
+    }
+    let _ = stream.set_read_timeout(Some(remaining));
+    match stream.read(tmp) {
+        Ok(0) | Err(_) => Err(ReadError::Drop),
+        Ok(n) => Ok(n),
+    }
+}
+
+fn read_http_request(
+    stream: &mut TcpStream,
+    deadline: Instant,
+) -> std::result::Result<HttpRequest, ReadError> {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 2048];
     let header_end = loop {
         if buf.len() > 16 * 1024 {
-            return None;
+            return Err(ReadError::Bad("headers too large"));
         }
-        let read = stream.read(&mut tmp).ok()?;
-        if read == 0 {
-            return None;
-        }
+        let read = read_with_deadline(stream, &mut tmp, deadline)?;
         buf.extend_from_slice(&tmp[..read]);
         if let Some(pos) = find_header_end(&buf) {
             break pos;
         }
     };
-    let header_text = std::str::from_utf8(&buf[..header_end]).ok()?;
+    let header_text =
+        std::str::from_utf8(&buf[..header_end]).map_err(|_| ReadError::Bad("malformed request"))?;
     let mut lines = header_text.split("\r\n");
-    let request_line = lines.next()?;
+    let bad = ReadError::Bad("malformed request");
+    let request_line = lines.next().ok_or(ReadError::Bad("malformed request"))?;
     let mut request_parts = request_line.split(' ');
-    let method = request_parts.next()?.to_owned();
-    let raw_path = request_parts.next()?;
-    let path = raw_path.split('?').next()?.to_owned();
-    if request_parts.next().is_none() {
-        return None;
+    let method = request_parts.next().unwrap_or("").to_owned();
+    let raw_path = request_parts
+        .next()
+        .ok_or(ReadError::Bad("malformed request"))?;
+    let path = raw_path.split('?').next().unwrap_or("").to_owned();
+    if request_parts.next().is_none() || method.is_empty() {
+        return Err(bad);
     }
     let mut headers = BTreeMap::new();
     for line in lines {
         if line.is_empty() {
             continue;
         }
-        let (name, value) = line.split_once(':')?;
-        headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
+        let Some((name, value)) = line.split_once(':') else {
+            return Err(ReadError::Bad("malformed header"));
+        };
+        let name = name.trim().to_ascii_lowercase();
+        let value = value.trim().to_owned();
+        if name == "transfer-encoding" {
+            return Err(ReadError::Bad("Transfer-Encoding is not supported"));
+        }
+        if name == "content-length" {
+            if let Some(previous) = headers.get(&name) {
+                if previous != &value {
+                    return Err(ReadError::Bad("conflicting Content-Length headers"));
+                }
+            }
+            if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(ReadError::Bad("invalid Content-Length"));
+            }
+        }
+        headers.insert(name, value);
     }
     let declared = headers
         .get("content-length")
@@ -1712,7 +1768,7 @@ fn read_http_request(stream: &mut TcpStream) -> Option<HttpRequest> {
         .unwrap_or(0);
     if declared > MAX_EVENT_BYTES {
         let body = Vec::new();
-        return Some(HttpRequest {
+        return Ok(HttpRequest {
             method,
             path,
             headers,
@@ -1721,17 +1777,11 @@ fn read_http_request(stream: &mut TcpStream) -> Option<HttpRequest> {
     }
     let mut body = buf[header_end + 4..].to_vec();
     while body.len() < declared {
-        let read = stream.read(&mut tmp).ok()?;
-        if read == 0 {
-            break;
-        }
+        let read = read_with_deadline(stream, &mut tmp, deadline)?;
         body.extend_from_slice(&tmp[..read]);
     }
-    if body.len() < declared {
-        return None;
-    }
     body.truncate(declared);
-    Some(HttpRequest {
+    Ok(HttpRequest {
         method,
         path,
         headers,
@@ -2422,6 +2472,107 @@ mod tests {
         assert!(response.starts_with("HTTP/1.1 400"), "{response}");
         assert_eq!(store.lock().unwrap().query(None, None).sessions, 0);
         drop(listener);
+    }
+
+    fn raw_exchange(addr: SocketAddr, raw: &str) -> String {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        stream.write_all(raw.as_bytes()).unwrap();
+        let mut response = String::new();
+        let _ = stream.read_to_string(&mut response);
+        response
+    }
+
+    fn listener_for(host: &str) -> (tempfile::TempDir, Arc<Mutex<UsageStore>>, UsageListener) {
+        let dir = tempfile::tempdir().unwrap();
+        let tokens = dir.path().join("ingest-tokens.json");
+        write_token_file(&tokens, &[host]);
+        let store = Arc::new(Mutex::new(store_in(dir.path())));
+        let listener = serve("127.0.0.1:0", false, &tokens, Arc::clone(&store)).unwrap();
+        (dir, store, listener)
+    }
+
+    #[test]
+    fn listener_rejects_conflicting_content_length() {
+        let (_dir, store, listener) = listener_for("host-a");
+        let raw = format!(
+            "POST /v1/usage/events HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 5\r\nAuthorization: Bearer {}\r\n\r\n{{}}",
+            fake_token("host-a")
+        );
+        let response = raw_exchange(listener.addr, &raw);
+        assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+        assert!(
+            response.contains("conflicting Content-Length"),
+            "{response}"
+        );
+        assert_eq!(store.lock().unwrap().query(None, None).sessions, 0);
+    }
+
+    #[test]
+    fn listener_rejects_non_numeric_content_length() {
+        let (_dir, _store, listener) = listener_for("host-a");
+        for value in ["+5", "-1", "0x10", "5 5", ""] {
+            let raw = format!("POST /v1/usage/events HTTP/1.1\r\nContent-Length: {value}\r\n\r\n");
+            let response = raw_exchange(listener.addr, &raw);
+            assert!(
+                response.starts_with("HTTP/1.1 400"),
+                "{value:?}: {response}"
+            );
+        }
+    }
+
+    #[test]
+    fn listener_rejects_transfer_encoding() {
+        let (_dir, store, listener) = listener_for("host-a");
+        let raw = format!(
+            "POST /v1/usage/events HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\nAuthorization: Bearer {}\r\n\r\n{{}}",
+            fake_token("host-a")
+        );
+        let response = raw_exchange(listener.addr, &raw);
+        assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+        assert!(response.contains("Transfer-Encoding"), "{response}");
+        assert_eq!(store.lock().unwrap().query(None, None).sessions, 0);
+    }
+
+    #[test]
+    fn listener_answers_malformed_requests_with_400() {
+        let (_dir, _store, listener) = listener_for("host-a");
+        let response = raw_exchange(listener.addr, "GARBAGE\r\n\r\n");
+        assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+        let response = raw_exchange(
+            listener.addr,
+            "GET /v1/usage/healthz HTTP/1.1\r\nno-colon-here\r\n\r\n",
+        );
+        assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+    }
+
+    #[test]
+    fn slow_drip_client_cannot_stall_other_hosts() {
+        let (_dir, _store, listener) = listener_for("host-a");
+        let addr = listener.addr;
+        let dripper = thread::spawn(move || {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            // One byte every 500ms never trips a per-read timeout.
+            for byte in b"GET /v1/usage/healthz HTTP/1.1\r\nX-Slow: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" {
+                if stream.write_all(&[*byte]).is_err() {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(500));
+            }
+        });
+        thread::sleep(Duration::from_millis(300));
+        let started = Instant::now();
+        let (status, _) = http_exchange(addr, "GET", "/v1/usage/healthz", None, "");
+        assert_eq!(status, 200);
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "healthz waited {:?} behind the slow client",
+            started.elapsed()
+        );
+        drop(listener);
+        let _ = dripper.join();
     }
 
     #[test]
