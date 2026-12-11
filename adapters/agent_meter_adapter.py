@@ -469,6 +469,122 @@ def _agy_reconnect_marker() -> str:
     return os.path.join(state_home, "agent-meter", "agy-reconnect-required")
 
 
+# A timeout latch expires. The first probe timeout waits 30 minutes and each
+# consecutive timeout doubles that wait, up to 6 hours. login_required does not
+# expire. A legacy plain-text file has no timestamp, so its age is the mtime
+# and it expires after the base backoff. That keeps a pre-fix timeout file from
+# pausing a headless host forever, and one later probe upgrades a real sign-in
+# failure to a login_required latch.
+_AGY_TIMEOUT_BACKOFF_BASE_SECONDS = 30 * 60
+_AGY_TIMEOUT_BACKOFF_CAP_SECONDS = 6 * 60 * 60
+_AGY_LEGACY_LATCH_SECONDS = _AGY_TIMEOUT_BACKOFF_BASE_SECONDS
+_AGY_LATCH_KINDS = ("timeout", "login_required")
+
+
+def _agy_timeout_backoff_seconds(attempts: int) -> float:
+    try:
+        count = int(attempts)
+    except (TypeError, ValueError):
+        count = 1
+    if count < 1:
+        count = 1
+    delay = _AGY_TIMEOUT_BACKOFF_BASE_SECONDS * (2 ** min(count - 1, 16))
+    return float(min(delay, _AGY_TIMEOUT_BACKOFF_CAP_SECONDS))
+
+
+def _agy_epoch_iso(epoch: float) -> str:
+    try:
+        parsed = dt.datetime.fromtimestamp(float(epoch), tz=dt.UTC).replace(microsecond=0)
+    except (OverflowError, OSError, ValueError):
+        return "unknown"
+    return parsed.isoformat().replace("+00:00", "Z")
+
+
+def _agy_read_latch() -> dict[str, Any] | None:
+    path = _agy_reconnect_marker()
+    try:
+        with open(path, encoding="utf-8") as stream:
+            text = stream.read()
+        mtime = os.path.getmtime(path)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        # Present but unreadable. Fail closed so a poll cannot loop.
+        return {
+            "kind": "login_required",
+            "at": time.time(),
+            "attempts": 1,
+            "legacy": False,
+            "unreadable": True,
+        }
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError:
+        payload = None
+    if isinstance(payload, dict) and payload.get("kind") in _AGY_LATCH_KINDS:
+        try:
+            at = float(payload.get("at"))
+        except (TypeError, ValueError):
+            at = float(mtime)
+        try:
+            attempts = int(payload.get("attempts") or 1)
+        except (TypeError, ValueError):
+            attempts = 1
+        if attempts < 1:
+            attempts = 1
+        return {"kind": str(payload["kind"]), "at": at, "attempts": attempts, "legacy": False}
+    return {"kind": "login_required", "at": float(mtime), "attempts": 1, "legacy": True}
+
+
+def _agy_latch_retry_epoch(latch: dict[str, Any]) -> float | None:
+    """When the next probe is allowed. None means only Connect may clear it."""
+    if latch.get("unreadable"):
+        return None
+    if latch.get("legacy"):
+        return float(latch["at"]) + _AGY_LEGACY_LATCH_SECONDS
+    if latch.get("kind") == "login_required":
+        return None
+    return float(latch["at"]) + _agy_timeout_backoff_seconds(int(latch.get("attempts") or 1))
+
+
+def _agy_latch_blocks(latch: dict[str, Any] | None, now: float | None = None) -> bool:
+    if latch is None:
+        return False
+    retry_at = _agy_latch_retry_epoch(latch)
+    if retry_at is None:
+        return True
+    return (time.time() if now is None else now) < retry_at
+
+
+def _agy_clear_reconnect_latch() -> None:
+    try:
+        os.remove(_agy_reconnect_marker())
+    except OSError:
+        return
+
+
+def _agy_reconnect_pause_detail() -> str:
+    latch = _agy_read_latch()
+    if latch is None:
+        return (
+            "Antigravity background refresh paused after a timeout or login request. "
+            "Use Connect to retry provider-owned sign-in. Agent Meter never accepts or stores a token."
+        )
+    kind = str(latch.get("kind") or "login_required")
+    source = "legacy " if latch.get("legacy") else ""
+    attempt = int(latch.get("attempts") or 1)
+    retry_at = _agy_latch_retry_epoch(latch)
+    if retry_at is None:
+        when = "next retry is allowed only after Connect succeeds"
+    else:
+        when = f"next retry allowed at {_agy_epoch_iso(retry_at)}"
+    return (
+        f"Antigravity background refresh paused after a {source}{kind} latch (attempt {attempt}); "
+        f"{when}. "
+        "Use Connect to run provider-owned sign-in. Agent Meter never accepts or stores a token."
+    )
+
+
 _AGY_KEYRING_UNAVAILABLE_MARKERS = (
     "~/.gemini/antigravity-cli/cache/antigravity-keyring-unavailable",
     "~/.gemini/antigravity-cli/cache/jetski-keyring-unavailable",
@@ -497,7 +613,7 @@ def _agy_keyring_cooldown_reason() -> str | None:
 
 
 def _agy_pause_reason() -> str | None:
-    if os.path.exists(_agy_reconnect_marker()):
+    if _agy_latch_blocks(_agy_read_latch()):
         return "refresh_paused"
     return _agy_keyring_cooldown_reason()
 
@@ -541,13 +657,32 @@ def _agy_subprocess_env() -> dict[str, str]:
     return env
 
 
-def _agy_latch_reconnect() -> bool:
+def _agy_latch_reconnect(kind: str = "login_required") -> bool:
+    if kind not in _AGY_LATCH_KINDS:
+        kind = "login_required"
     path = _agy_reconnect_marker()
+    existing = _agy_read_latch()
+    if (
+        kind == "timeout"
+        and isinstance(existing, dict)
+        and existing.get("kind") == "timeout"
+        and not existing.get("legacy")
+        and not existing.get("unreadable")
+    ):
+        try:
+            attempts = int(existing.get("attempts") or 1) + 1
+        except (TypeError, ValueError):
+            attempts = 1
+    else:
+        attempts = 1
+    if attempts < 1:
+        attempts = 1
+    payload = {"kind": kind, "at": int(time.time()), "attempts": attempts}
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as stream:
-            stream.write("reconnect required\n")
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(json.dumps(payload) + "\n")
         return True
     except OSError:
         return False
@@ -584,13 +719,13 @@ def _agy_login_required() -> dict[str, Any]:
 
 
 def _agy_refresh_paused(reason: str) -> dict[str, Any]:
-    detail = (
-        "Antigravity keyring is in its one-hour cooldown; background refresh is paused. "
-        "An interactive login may still be valid."
-        if reason == "keyring_cooldown" else
-        "Antigravity background refresh paused after a timeout or login request. "
-        "Use Connect to retry provider-owned sign-in. Agent Meter never accepts or stores a token."
-    )
+    if reason == "keyring_cooldown":
+        detail = (
+            "Antigravity keyring is in its one-hour cooldown; background refresh is paused. "
+            "An interactive login may still be valid."
+        )
+    else:
+        detail = _agy_reconnect_pause_detail()
     return unavailable("antigravity", "Antigravity", "antigravity", detail, reason=reason)
 
 
@@ -625,7 +760,7 @@ def agy() -> dict[str, Any]:
                 return _agy_login_required()
             raise
         try:
-            return normalize_agy(payload)
+            state = normalize_agy(payload)
         except (ValueError, KeyError, TypeError, AttributeError):
             cooldown = _agy_keyring_cooldown_reason()
             if cooldown:
@@ -633,6 +768,8 @@ def agy() -> dict[str, Any]:
             if _agy_text_requires_login(output.stdout, output.stderr):
                 return _agy_login_required()
             raise
+        _agy_clear_reconnect_latch()
+        return state
     except FileNotFoundError:
         return _cli_not_installed(
             "antigravity",
@@ -644,7 +781,7 @@ def agy() -> dict[str, Any]:
         cooldown = _agy_keyring_cooldown_reason()
         if cooldown:
             return _agy_refresh_paused(cooldown)
-        latched = _agy_latch_reconnect()
+        latched = _agy_latch_reconnect("timeout")
         return unavailable(
             "antigravity", "Antigravity", "antigravity",
             "Antigravity usage timed out. " +

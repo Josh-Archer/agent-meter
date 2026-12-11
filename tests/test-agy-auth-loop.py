@@ -92,7 +92,8 @@ class AuthLoop(unittest.TestCase):
   with patch.object(a,'_cli_installed',return_value=True),patch.object(a.subprocess,'run',side_effect=subprocess.TimeoutExpired('agy',20)) as run:
    self.assertEqual(a.agy()['reason'],'timeout');self.assertEqual(a.agy()['reason'],'refresh_paused');self.assertEqual(run.call_count,1)
    self.assertEqual(run.call_args.kwargs['stdin'],subprocess.DEVNULL);self.assertTrue(run.call_args.kwargs['start_new_session']);self.assertLess(run.call_args.kwargs['timeout'],30)
-  self.assertEqual(pathlib.Path(a._agy_reconnect_marker()).read_text(),'reconnect required\n')
+  latch=json.loads(pathlib.Path(a._agy_reconnect_marker()).read_text())
+  self.assertEqual(latch['kind'],'timeout');self.assertEqual(latch['attempts'],1);self.assertIsInstance(latch['at'],int)
  def test_expired_marker_allows_retry(self):
   marker=pathlib.Path(self.tmp.name)/'.gemini/antigravity-cli/cache/antigravity-keyring-unavailable';marker.parent.mkdir(parents=True);marker.touch();os.utime(marker,(0,0))
   self.assertIsNone(a._agy_pause_reason());self.assertTrue(marker.exists())

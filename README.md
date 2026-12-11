@@ -870,9 +870,14 @@ only touch docs, Markdown, `.github/` or `tests/` are not released. See
 
 Agent Meter respects agy's one-hour keyring-timeout cooldown without reading or
 removing provider credential files. During that cooldown quota is unavailable,
-not zero, and an interactive agy session may still be signed in. A usage timeout,
-or command output that asks for login or OAuth, pauses later automatic attempts
-until **Connect** succeeds. This pause requires a writable Agent Meter state
+not zero, and an interactive agy session may still be signed in. A usage timeout writes a `timeout` latch that pauses later probes for 30 minutes,
+doubling up to 6 hours after each consecutive timeout. When that backoff ends,
+one background probe is allowed. Success removes the latch; another timeout
+re-latches with the longer backoff. Command output that asks for login or OAuth
+writes a `login_required` latch that stays until **Connect** succeeds. A legacy
+plain-text latch is treated as `login_required` but expires from its file mtime
+(30 minutes), so a pre-fix timeout file cannot pause a headless host forever.
+This pause requires a writable Agent Meter state
 directory; if the reconnect latch cannot be saved, refresh may retry. Connect runs the
 provider-owned `agy acp --login` flow and clears only Agent Meter's retry latch;
 it does not accept tokens. Provider cooldown remains in force after login until
