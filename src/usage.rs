@@ -33,6 +33,11 @@ pub const TOKEN_SCHEMA: &str = "agent-meter.ingest-tokens/v1";
 pub const EVENTS_FILE_NAME: &str = "usage-events.jsonl";
 pub const INDEX_FILE_NAME: &str = "usage-index.json";
 pub const TODAY_FILE_NAME: &str = "usage-today.json";
+pub const ALERTS_FILE_NAME: &str = "usage-alerts.jsonl";
+pub const ALERT_SCHEMA: &str = "agent-meter.usage-alert/v1";
+/// A session this long (or with any recorded request) counts as busy.
+pub const BUSY_SESSION_MS: u64 = 60_000;
+const MAX_ALERTED: usize = MAX_SESSIONS;
 pub const INBOX_DIR_NAME: &str = "inbox";
 pub const PROCESSED_DIR_NAME: &str = "processed";
 pub const REJECTED_DIR_NAME: &str = "rejected";
@@ -315,6 +320,10 @@ impl UsagePaths {
 
     pub fn today_path(&self) -> PathBuf {
         self.root.join(TODAY_FILE_NAME)
+    }
+
+    pub fn alerts_path(&self) -> PathBuf {
+        self.root.join(ALERTS_FILE_NAME)
     }
 }
 
@@ -671,6 +680,9 @@ struct UsageIndexFile {
     version: u8,
     sessions: Vec<StoredSession>,
     seen_keys: Vec<String>,
+    /// Sessions already alerted as silent parsers, `host|harness|session_id`.
+    #[serde(default)]
+    alerted: Vec<String>,
 }
 
 enum Outcome {
@@ -686,6 +698,7 @@ pub struct UsageStore {
     jsonl_lines: u64,
     limits: Limits,
     extra_today: Vec<PathBuf>,
+    alerted: VecDeque<String>,
 }
 
 impl UsageStore {
@@ -698,6 +711,7 @@ impl UsageStore {
             jsonl_lines: 0,
             limits: default_limits(),
             extra_today: Vec::new(),
+            alerted: VecDeque::new(),
         };
         store.load_index()?;
         let dirty = store.replay_log()?;
@@ -767,15 +781,66 @@ impl UsageStore {
                 self.append_log(&event)?;
             }
             self.remember_key(event.idempotency_key.clone());
+            if append {
+                self.check_silent_parser(&event);
+            }
             self.sessions[position].event = event;
             return Ok(Outcome::Accepted);
         }
         if append {
             self.append_log(&event)?;
+            self.check_silent_parser(&event);
         }
         self.remember_key(event.idempotency_key.clone());
         self.sessions.push(StoredSession { event });
         Ok(Outcome::Accepted)
+    }
+
+    /// Raise one alert per session when a live snapshot looks like a parser
+    /// that has silently stopped reading usage. Alert delivery never fails
+    /// ingest: the event is already accepted.
+    fn check_silent_parser(&mut self, event: &UsageEvent) {
+        let Some(reason) = silent_parser_reason(event) else {
+            return;
+        };
+        let key = format!("{}|{}|{}", event.host, event.harness, event.session_id);
+        if self.alerted.contains(&key) {
+            return;
+        }
+        self.alerted.push_back(key);
+        while self.alerted.len() > MAX_ALERTED {
+            self.alerted.pop_front();
+        }
+        let document = serde_json::json!({
+            "schema": ALERT_SCHEMA,
+            "kind": "silent_parser",
+            "host": event.host,
+            "harness": event.harness,
+            "harness_version": event.harness_version,
+            "session_id": event.session_id,
+            "seq": event.seq,
+            "observed_at": event.observed_at,
+            "reason": reason,
+        });
+        eprintln!(
+            "agent-meterd: usage alert: {} {} v{} session {}: {}",
+            event.host, event.harness, event.harness_version, event.session_id, reason
+        );
+        if let Err(err) = self.append_alert(&document) {
+            eprintln!("agent-meterd: could not write usage alert: {err}");
+        }
+    }
+
+    fn append_alert(&self, document: &Value) -> Result<()> {
+        let path = self.paths.alerts_path();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let mut line = serde_json::to_vec(document)?;
+        line.push(b'\n');
+        file.write_all(&line)?;
+        Ok(())
     }
 
     fn remember_key(&mut self, key: String) {
@@ -882,6 +947,7 @@ impl UsageStore {
         self.sessions = index.sessions;
         self.seen_order = index.seen_keys.into();
         self.seen = self.seen_order.iter().cloned().collect();
+        self.alerted = index.alerted.into();
         Ok(())
     }
 
@@ -928,6 +994,7 @@ impl UsageStore {
             version: INDEX_VERSION,
             sessions: self.sessions.clone(),
             seen_keys: self.seen_order.iter().cloned().collect(),
+            alerted: self.alerted.iter().cloned().collect(),
         };
         let encoded = serde_json::to_vec_pretty(&index)?;
         atomic_write(&path, &encoded)
@@ -1094,6 +1161,71 @@ impl UsageStore {
         });
         self.publish_today(now)
     }
+}
+
+/// Why a snapshot looks like a parser reading nothing from a busy session,
+/// or `None` when it looks healthy or the session is not clearly busy.
+///
+/// Busy means the session ran at least [`BUSY_SESSION_MS`] (by `duration_ms`,
+/// else `started_at` to `ended_at`/`observed_at`) or recorded a request.
+/// Silent means no model row carries a positive token count or cost. Unknown
+/// (`null`) counts as silent here: a busy session with nothing known is
+/// exactly the version-drift failure the alert exists for.
+pub fn silent_parser_reason(event: &UsageEvent) -> Option<String> {
+    let requests: u64 = event
+        .models
+        .iter()
+        .filter_map(|model| model.requests)
+        .fold(0u64, u64::saturating_add);
+    let duration_ms = event.duration_ms.or_else(|| {
+        let start = DateTime::parse_from_rfc3339(event.started_at.as_deref()?).ok()?;
+        let end = DateTime::parse_from_rfc3339(
+            event
+                .ended_at
+                .as_deref()
+                .unwrap_or(event.observed_at.as_str()),
+        )
+        .ok()?;
+        u64::try_from((end - start).num_milliseconds()).ok()
+    });
+    let long = duration_ms.is_some_and(|ms| ms >= BUSY_SESSION_MS);
+    if requests == 0 && !long {
+        return None;
+    }
+    let has_usage = event.models.iter().any(|model| {
+        [
+            model.input_tokens,
+            model.output_tokens,
+            model.cache_read_tokens,
+            model.cache_write_tokens,
+            model.reasoning_tokens,
+        ]
+        .iter()
+        .any(|count| count.is_some_and(|n| n > 0))
+            || model.cost_usd.is_some_and(|cost| cost > 0.0)
+    });
+    if has_usage {
+        return None;
+    }
+    let seen = if event.models.is_empty() {
+        "no model rows"
+    } else if event
+        .models
+        .iter()
+        .all(|model| model.input_tokens.is_none() && model.output_tokens.is_none())
+    {
+        "input/output tokens unknown"
+    } else {
+        "all token counts zero"
+    };
+    let busy = match (requests, duration_ms) {
+        (r, Some(ms)) if r > 0 => format!("{r} requests over {}s", ms / 1000),
+        (r, None) if r > 0 => format!("{r} requests"),
+        (_, ms) => format!("{}s long", ms.unwrap_or(0) / 1000),
+    };
+    Some(format!(
+        "parser reported {seen} for a busy session ({busy}); the harness format may have changed"
+    ))
 }
 
 fn event_time(event: &UsageEvent) -> DateTime<Utc> {
@@ -1860,6 +1992,139 @@ mod tests {
     fn accept(store: &mut UsageStore, event: &UsageEvent) -> IngestResult {
         let bytes = serde_json::to_vec(event).unwrap();
         store.accept_payload(&bytes, None).unwrap()
+    }
+
+    fn alerts(dir: &Path) -> Vec<Value> {
+        let path = UsagePaths::from_root(dir.join("agent-meter")).alerts_path();
+        match fs::read_to_string(path) {
+            Ok(text) => text
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn busy_zero(seq: u64) -> UsageEvent {
+        let mut event = event_with(
+            "homelabdesktop",
+            "codex",
+            "s-zero",
+            seq,
+            "2026-11-12T15:00:00Z",
+            Some(0),
+            Some(0),
+        );
+        event.models[0].cache_write_tokens = Some(0);
+        event.models[0].requests = Some(4);
+        event.duration_ms = Some(300_000);
+        event
+    }
+
+    #[test]
+    fn busy_session_with_zero_tokens_alerts_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store_in(dir.path());
+        accept(&mut store, &busy_zero(1));
+        accept(&mut store, &busy_zero(2));
+        let found = alerts(dir.path());
+        assert_eq!(found.len(), 1, "one alert per session");
+        assert_eq!(found[0]["schema"], ALERT_SCHEMA);
+        assert_eq!(found[0]["kind"], "silent_parser");
+        assert_eq!(found[0]["harness"], "codex");
+        assert_eq!(found[0]["session_id"], "s-zero");
+        assert!(found[0]["reason"].as_str().unwrap().contains("zero"));
+        // The alert is not repeated after a restart either.
+        drop(store);
+        let mut store = store_in(dir.path());
+        accept(&mut store, &busy_zero(3));
+        assert_eq!(alerts(dir.path()).len(), 1);
+    }
+
+    #[test]
+    fn alert_carries_no_content_beyond_identifiers() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store_in(dir.path());
+        accept(&mut store, &busy_zero(1));
+        let found = alerts(dir.path());
+        let keys: Vec<&str> = found[0]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        for key in &keys {
+            assert!(
+                [
+                    "schema",
+                    "kind",
+                    "host",
+                    "harness",
+                    "harness_version",
+                    "session_id",
+                    "seq",
+                    "observed_at",
+                    "reason"
+                ]
+                .contains(key),
+                "unexpected key {key}"
+            );
+        }
+    }
+
+    #[test]
+    fn quiet_or_healthy_sessions_do_not_alert() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store_in(dir.path());
+        // Short session, no requests: not busy.
+        let mut idle = busy_zero(1);
+        idle.session_id = "idle".into();
+        idle.idempotency_key = canonical_idempotency_key("homelabdesktop", "codex", "idle", 1);
+        idle.models[0].requests = Some(0);
+        idle.duration_ms = Some(5_000);
+        accept(&mut store, &idle);
+        // Busy but tokens present.
+        let mut healthy = busy_zero(1);
+        healthy.session_id = "healthy".into();
+        healthy.idempotency_key =
+            canonical_idempotency_key("homelabdesktop", "codex", "healthy", 1);
+        healthy.models[0].output_tokens = Some(12);
+        accept(&mut store, &healthy);
+        assert!(alerts(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn unknown_counts_and_empty_models_alert_when_busy() {
+        let mut unknown = busy_zero(1);
+        unknown.models[0].input_tokens = None;
+        unknown.models[0].output_tokens = None;
+        unknown.models[0].cache_write_tokens = None;
+        assert!(silent_parser_reason(&unknown).unwrap().contains("unknown"));
+        let mut empty = busy_zero(1);
+        empty.models.clear();
+        assert!(silent_parser_reason(&empty)
+            .unwrap()
+            .contains("no model rows"));
+        // Duration from started_at/observed_at when duration_ms is null.
+        empty.duration_ms = None;
+        empty.started_at = Some("2026-11-12T14:58:00Z".into());
+        assert!(silent_parser_reason(&empty).is_some());
+        empty.started_at = Some("2026-11-12T14:59:50Z".into());
+        assert!(silent_parser_reason(&empty).is_none());
+    }
+
+    #[test]
+    fn replayed_log_does_not_alert() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let mut store = store_in(dir.path());
+            accept(&mut store, &busy_zero(1));
+        }
+        let root = dir.path().join("agent-meter");
+        fs::remove_file(root.join(INDEX_FILE_NAME)).unwrap();
+        fs::remove_file(root.join(ALERTS_FILE_NAME)).unwrap();
+        let _store = store_in(dir.path());
+        assert!(alerts(dir.path()).is_empty());
     }
 
     #[test]

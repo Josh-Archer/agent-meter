@@ -204,6 +204,23 @@ This is the contract for the shared reporter and the per-harness hooks
 (Josh-Archer/agent-setup#140 and #141–#143). Those reporters are not part of
 this repository. They should send only the fields below.
 
+### Silent parser alert
+
+A parser that breaks after a CLI update tends to report zero tokens for a
+session that is plainly busy. When a live snapshot is busy (at least one
+request, or at least 60 s long by `duration_ms` or `started_at` to
+`ended_at`/`observed_at`) and no model row has a positive token count or cost
+(empty `models`, all `null`, or all `0`), the daemon logs one line to stderr and
+appends one JSON line to `usage-alerts.jsonl` next to the usage store:
+
+```json
+{"schema":"agent-meter.usage-alert/v1","kind":"silent_parser","host":"homelabdesktop","harness":"codex","harness_version":"0.167.0","session_id":"...","seq":2,"observed_at":"2026-11-12T15:00:00Z","reason":"parser reported all token counts zero for a busy session (4 requests over 300s); the harness format may have changed"}
+```
+
+There is one alert per `(host, harness, session_id)`, remembered across daemon
+restarts. Alerts carry identifiers only, never content, and a failed alert write
+never rejects the event. Replaying the log on startup does not alert.
+
 ### Privacy
 
 The validator rejects unknown keys, including nested ones. Do not send a
