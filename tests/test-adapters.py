@@ -3,12 +3,14 @@ import io
 import json
 import os
 import stat
+import subprocess
 import sys
 import tempfile
 import time
 import urllib.parse
 from contextlib import contextmanager, redirect_stderr
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "adapters"))
 import agent_meter_adapter as adapter
@@ -658,6 +660,244 @@ def test_agy_multi_group_env_override() -> None:
     assert len(state["windows"]) == 1
     assert state["windows"][0]["remaining_percent"] == 25.0
     assert state["windows"][0]["id"] == "claude-models-weekly"
+
+
+_AGY_USAGE_STDOUT = json.dumps({
+    "quota_summary": {
+        "groups": [{
+            "display_name": "Gemini Models",
+            "buckets": [{
+                "window": "5h",
+                "remaining_pct": 40.0,
+                "reset_time": "2026-12-11T00:00:00Z",
+            }],
+        }],
+    },
+})
+
+
+def _agy_isolated_env(tmp: str) -> dict[str, str]:
+    return {
+        "HOME": tmp,
+        "XDG_STATE_HOME": str(Path(tmp) / "state"),
+        "XDG_CONFIG_HOME": str(Path(tmp) / "config"),
+        "XDG_CACHE_HOME": str(Path(tmp) / "cache"),
+    }
+
+
+def _agy_latch_path() -> Path:
+    return Path(adapter._agy_reconnect_marker())
+
+
+def _write_agy_latch(payload: dict) -> Path:
+    path = _agy_latch_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload) + "\n", encoding="utf-8")
+    return path
+
+
+def _retry_epoch(detail: str) -> float:
+    stamp = detail.split("next retry allowed at ", 1)[1].split(".", 1)[0]
+    return adapter.dt.datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+
+
+def test_agy_timeout_backoff_seconds_doubles_to_six_hours() -> None:
+    base = 30 * 60
+    assert adapter._agy_timeout_backoff_seconds(1) == base
+    assert adapter._agy_timeout_backoff_seconds(2) == base * 2
+    assert adapter._agy_timeout_backoff_seconds(3) == base * 4
+    assert adapter._agy_timeout_backoff_seconds(4) == base * 8
+    assert adapter._agy_timeout_backoff_seconds(5) == 6 * 60 * 60
+    assert adapter._agy_timeout_backoff_seconds(9) == 6 * 60 * 60
+    assert adapter._AGY_LEGACY_LATCH_SECONDS == base
+
+
+def test_agy_timeout_latch_is_respected_until_backoff_expires() -> None:
+    """A probe timeout writes a timeout latch and blocks further probes until it expires."""
+    with tempfile.TemporaryDirectory() as tmp:
+        with patched_env(_agy_isolated_env(tmp)):
+            with patch.object(adapter, "_cli_installed", return_value=True), patch.object(
+                adapter.subprocess, "run", side_effect=subprocess.TimeoutExpired("agy", 20),
+            ) as run:
+                timed_out = adapter.agy()
+                assert timed_out["reason"] == "timeout", timed_out
+                latch = json.loads(_agy_latch_path().read_text(encoding="utf-8"))
+                assert latch["kind"] == "timeout"
+                assert latch["attempts"] == 1
+                assert isinstance(latch["at"], int)
+                assert abs(latch["at"] - int(time.time())) <= 5
+                assert stat.S_IMODE(_agy_latch_path().stat().st_mode) == 0o600
+                paused = adapter.agy()
+                assert paused["reason"] == "refresh_paused", paused
+                assert "timeout" in paused["detail"]
+                assert "next retry allowed at " in paused["detail"]
+                assert abs(_retry_epoch(paused["detail"]) - (latch["at"] + 30 * 60)) <= 2
+                assert run.call_count == 1
+                assert run.call_args.kwargs["stdin"] is subprocess.DEVNULL
+                assert run.call_args.kwargs["start_new_session"] is True
+                assert run.call_args.kwargs["timeout"] < 30
+
+            done = subprocess.CompletedProcess(["agy"], 0, stdout=_AGY_USAGE_STDOUT, stderr="")
+            with patch.object(adapter, "_cli_installed", return_value=True), patch.object(
+                adapter.subprocess, "run", return_value=done,
+            ) as run:
+                held = adapter.agy()
+                assert held["reason"] == "refresh_paused", held
+                assert "timeout" in held["detail"]
+                assert run.call_count == 0
+
+
+def test_agy_expired_timeout_latch_probes_once_and_success_clears_it() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        with patched_env(_agy_isolated_env(tmp)):
+            _write_agy_latch({
+                "kind": "timeout",
+                "at": int(time.time()) - (30 * 60) - 5,
+                "attempts": 1,
+            })
+            done = subprocess.CompletedProcess(["agy"], 0, stdout=_AGY_USAGE_STDOUT, stderr="")
+            with patch.object(adapter, "_cli_installed", return_value=True), patch.object(
+                adapter.subprocess, "run", return_value=done,
+            ) as run:
+                recovered = adapter.agy()
+                assert recovered["status"] == "fresh", recovered
+                assert recovered["windows"][0]["remaining_percent"] == 40.0
+                assert run.call_count == 1
+                assert run.call_args.kwargs["stdin"] is subprocess.DEVNULL
+                assert run.call_args.kwargs["start_new_session"] is True
+            assert not _agy_latch_path().exists()
+
+
+def test_agy_expired_timeout_relatches_with_longer_backoff() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        with patched_env(_agy_isolated_env(tmp)):
+            marker = _write_agy_latch({
+                "kind": "timeout",
+                "at": int(time.time()) - (30 * 60) - 5,
+                "attempts": 1,
+            })
+            with patch.object(adapter, "_cli_installed", return_value=True), patch.object(
+                adapter.subprocess, "run", side_effect=subprocess.TimeoutExpired("agy", 20),
+            ) as run:
+                again = adapter.agy()
+                assert again["reason"] == "timeout", again
+                assert run.call_count == 1
+                assert run.call_args.kwargs["start_new_session"] is True
+            second = json.loads(marker.read_text(encoding="utf-8"))
+            assert second["kind"] == "timeout"
+            assert second["attempts"] == 2
+            # 30 minutes into a 60-minute backoff is still paused.
+            second["at"] = int(time.time()) - (30 * 60) - 5
+            marker.write_text(json.dumps(second) + "\n", encoding="utf-8")
+            with patch.object(adapter, "_cli_installed", return_value=True), patch.object(
+                adapter.subprocess, "run", side_effect=subprocess.TimeoutExpired("agy", 20),
+            ) as run:
+                held = adapter.agy()
+                assert held["reason"] == "refresh_paused", held
+                assert "timeout" in held["detail"]
+                assert "next retry allowed at " in held["detail"]
+                assert abs(_retry_epoch(held["detail"]) - (second["at"] + 60 * 60)) <= 2
+                assert run.call_count == 0
+            # Past the doubled backoff, exactly one probe runs.
+            second["at"] = int(time.time()) - (60 * 60) - 5
+            marker.write_text(json.dumps(second) + "\n", encoding="utf-8")
+            with patch.object(adapter, "_cli_installed", return_value=True), patch.object(
+                adapter.subprocess, "run", side_effect=subprocess.TimeoutExpired("agy", 20),
+            ) as run:
+                assert adapter.agy()["reason"] == "timeout"
+                assert run.call_count == 1
+            third = json.loads(marker.read_text(encoding="utf-8"))
+            assert third["attempts"] == 3
+
+
+def test_agy_login_required_latch_never_auto_expires() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        with patched_env(_agy_isolated_env(tmp)):
+            marker = _write_agy_latch({"kind": "login_required", "at": 0, "attempts": 1})
+            with patch.object(adapter, "_cli_installed", return_value=True), patch.object(
+                adapter.subprocess, "run",
+            ) as run:
+                paused = adapter.agy()
+                assert paused["reason"] == "refresh_paused", paused
+                assert "login_required" in paused["detail"]
+                assert "Connect" in paused["detail"]
+                run.assert_not_called()
+            assert json.loads(marker.read_text(encoding="utf-8"))["kind"] == "login_required"
+
+
+def test_agy_legacy_text_latch_is_time_bounded_login_required() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        with patched_env(_agy_isolated_env(tmp)):
+            marker = _agy_latch_path()
+            marker.parent.mkdir(parents=True)
+            marker.write_text("reconnect required\n", encoding="utf-8")
+            now = time.time()
+            os.utime(marker, (now, now))
+            with patch.object(adapter, "_cli_installed", return_value=True), patch.object(
+                adapter.subprocess, "run",
+            ) as run:
+                paused = adapter.agy()
+                assert paused["reason"] == "refresh_paused", paused
+                assert "login_required" in paused["detail"]
+                assert "next retry allowed at " in paused["detail"]
+                assert abs(_retry_epoch(paused["detail"]) - (now + 30 * 60)) <= 2
+                run.assert_not_called()
+
+            expired = now - (30 * 60) - 5
+            os.utime(marker, (expired, expired))
+            done = subprocess.CompletedProcess(["agy"], 0, stdout=_AGY_USAGE_STDOUT, stderr="")
+            with patch.object(adapter, "_cli_installed", return_value=True), patch.object(
+                adapter.subprocess, "run", return_value=done,
+            ) as run:
+                recovered = adapter.agy()
+                assert recovered["status"] == "fresh", recovered
+                assert run.call_count == 1
+                assert run.call_args.kwargs["start_new_session"] is True
+            assert not marker.exists()
+
+            marker.write_text("reconnect required\n", encoding="utf-8")
+            os.utime(marker, (expired, expired))
+            err = subprocess.CalledProcessError(1, "agy", stderr="sign in required")
+            with patch.object(adapter, "_cli_installed", return_value=True), patch.object(
+                adapter.subprocess, "run", side_effect=err,
+            ) as run:
+                upgraded = adapter.agy()
+                assert upgraded["reason"] == "login_required", upgraded
+                assert run.call_count == 1
+            stored = json.loads(marker.read_text(encoding="utf-8"))
+            assert stored["kind"] == "login_required"
+            stored["at"] = 0
+            marker.write_text(json.dumps(stored) + "\n", encoding="utf-8")
+            with patch.object(adapter, "_cli_installed", return_value=True), patch.object(
+                adapter.subprocess, "run",
+            ) as run:
+                still = adapter.agy()
+                assert still["reason"] == "refresh_paused", still
+                assert "login_required" in still["detail"]
+                run.assert_not_called()
+
+
+def test_agy_unwritable_state_dir_stays_retryable() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        state = Path(tmp) / "state"
+        state.mkdir()
+        state.chmod(0o500)
+        try:
+            with patched_env(_agy_isolated_env(tmp)):
+                with patch.object(adapter, "_cli_installed", return_value=True), patch.object(
+                    adapter.subprocess, "run", side_effect=subprocess.TimeoutExpired("agy", 20),
+                ) as run:
+                    first = adapter.agy()
+                    assert first["reason"] == "timeout", first
+                    assert "background refresh may retry" in first["detail"]
+                    second = adapter.agy()
+                    assert second["reason"] == "timeout", second
+                    assert "background refresh may retry" in second["detail"]
+                    assert run.call_count == 2
+                    assert run.call_args.kwargs["start_new_session"] is True
+                assert not (state / "agent-meter" / "agy-reconnect-required").exists()
+        finally:
+            state.chmod(0o700)
 
 
 # ---------------------------------------------------------------------------
@@ -2632,6 +2872,13 @@ if __name__ == "__main__":
     test_agy_fixture_all_pools()
     test_agy_unreadable_pool_omitted_never_fabricated()
     test_agy_multi_group_env_override()
+    test_agy_timeout_backoff_seconds_doubles_to_six_hours()
+    test_agy_timeout_latch_is_respected_until_backoff_expires()
+    test_agy_expired_timeout_latch_probes_once_and_success_clears_it()
+    test_agy_expired_timeout_relatches_with_longer_backoff()
+    test_agy_login_required_latch_never_auto_expires()
+    test_agy_legacy_text_latch_is_time_bounded_login_required()
+    test_agy_unwritable_state_dir_stays_retryable()
     test_claude_normalize()
     test_claude_normalize_only_one_window()
     test_claude_normalize_missing_rate_limits()
