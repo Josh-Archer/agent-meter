@@ -495,6 +495,39 @@ def test_agy() -> None:
     assert state["windows"][0]["remaining_percent"] == 62.5
 
 
+def test_non_finite_and_bool_numerics_never_fabricate_quota() -> None:
+    nan, inf = float("nan"), float("inf")
+    for bucket in (
+        {"window": "5h", "remaining_pct": True},
+        {"window": "5h", "remaining_pct": nan},
+        {"window": "5h", "remaining_pct": -inf},
+        {"window": "5h", "remaining_fraction": inf},
+        {"window": "5h", "remaining_fraction": nan},
+        {"window": "5h", "remaining_fraction": False},
+    ):
+        assert adapter.agy_window("G", bucket) is None, bucket
+    real_zero = adapter.agy_window("G", {"window": "5h", "remaining_pct": 0})
+    assert real_zero is not None and real_zero["remaining_percent"] == 0.0
+    frac = adapter.agy_window("G", {"window": "5h", "remaining_fraction": 0.25})
+    assert frac is not None and frac["remaining_percent"] == 25.0
+    for bad in (nan, inf, True):
+        try:
+            adapter.normalize_copilot({"used": bad}, allowance=100)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"copilot used={bad!r} must be rejected")
+    ok = adapter.normalize_copilot({"used": 25}, allowance=100)
+    assert ok["windows"][0]["remaining_percent"] == 75.0
+    now = adapter.dt.datetime(2026, 12, 1, tzinfo=adapter.dt.UTC)
+    for observed in (nan, inf, 1e300):
+        state = adapter.normalize_muse(
+            {"window": {"usedPercent": 10, "windowDurationMins": 300}, "observedAtMs": observed}, now
+        )
+        assert state["status"] == "stale", observed
+        assert state["windows"][0]["remaining_percent"] == 90.0
+
+
 def test_agy_disabled_bucket_skipped() -> None:
     state = adapter.normalize_agy({"quota_summary": {"groups": [{"display_name": "Gemini Models", "buckets": [
         {"window": "5h", "remaining_pct": 50.0, "reset_time": "2026-08-30T20:00:00+00:00"},
@@ -2626,6 +2659,7 @@ if __name__ == "__main__":
     test_codex_hung_after_init_times_out()
     test_codex_app_server_success()
     test_agy()
+    test_non_finite_and_bool_numerics_never_fabricate_quota()
     test_agy_disabled_bucket_skipped()
     test_agy_provider_usage_command()
     test_agy_multi_group_reports_all_pools()

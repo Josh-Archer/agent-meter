@@ -322,10 +322,12 @@ def _agy_window_suffix(bucket: dict[str, Any]) -> str:
 
 
 def agy_window(group: str, bucket: dict[str, Any]) -> dict[str, Any] | None:
-    remaining = bucket.get("remaining_pct")
-    if remaining is None and isinstance(bucket.get("remaining_fraction"), (int, float)):
-        remaining = float(bucket["remaining_fraction"]) * 100.0
-    if not isinstance(remaining, (int, float)):
+    remaining = _number(bucket.get("remaining_pct"))
+    if remaining is None:
+        fraction = _number(bucket.get("remaining_fraction"))
+        if fraction is not None:
+            remaining = fraction * 100.0
+    if remaining is None or not math.isfinite(remaining):
         return None
     raw_window = bucket.get("window") or bucket.get("display_name") or bucket.get("name") or "Quota"
     window_suffix = _agy_window_suffix(bucket)
@@ -1286,7 +1288,10 @@ def copilot_json(command: list[str]) -> Any:
 
 
 def _number(value: Any) -> float | None:
-    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
 
 
 def normalize_copilot(payload: Any, allowance: float | None = None) -> dict[str, Any]:
@@ -1984,9 +1989,16 @@ def normalize_muse(payload: dict[str, Any], now: dt.datetime | None = None) -> d
         age_stale = True
         age_seconds = None
     else:
-        observed = dt.datetime.fromtimestamp(float(observed_ms) / 1000.0, tz=dt.UTC)
-        age_seconds = max(0.0, (current - observed).total_seconds())
-        age_stale = age_seconds > _muse_max_age_seconds()
+        try:
+            observed = dt.datetime.fromtimestamp(float(observed_ms) / 1000.0, tz=dt.UTC)
+        except (OverflowError, OSError, ValueError):
+            observed = None
+        if observed is None:
+            age_stale = True
+            age_seconds = None
+        else:
+            age_seconds = max(0.0, (current - observed).total_seconds())
+            age_stale = age_seconds > _muse_max_age_seconds()
     stale = age_stale or reset_passed
     if reset_passed:
         detail = "Muse usage window has reset; run muse once to refresh"
