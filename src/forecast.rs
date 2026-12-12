@@ -178,6 +178,27 @@ fn cycle_key(resets_at: Option<DateTime<Utc>>) -> String {
         .unwrap_or_else(|| "unknown".to_owned())
 }
 
+/// True when `observation` belongs to a later quota cycle than `previous`.
+///
+/// Two signals count:
+/// - the provider's reset passed: `previous.resets_at` is at or before the new
+///   observation's time, and the new observation reports a later reset. This
+///   catches resets after light use, where remaining rises by only a few
+///   points.
+/// - remaining jumps up by at least [`RESET_JUMP_PERCENT`], for providers that
+///   report no reset time.
+fn starts_new_cycle(previous: &UsageObservation, observation: &UsageObservation) -> bool {
+    if observation.remaining_percent - previous.remaining_percent >= RESET_JUMP_PERCENT {
+        return true;
+    }
+    match (previous.resets_at, observation.resets_at) {
+        (Some(previous_reset), Some(next_reset)) => {
+            previous_reset <= observation.observed_at && next_reset > previous_reset
+        }
+        _ => false,
+    }
+}
+
 /// Record one observation, enforcing the per-window bound and detecting quota
 /// resets. A reset starts a fresh cycle: older observations and threshold
 /// notification records are dropped.
@@ -192,9 +213,7 @@ pub fn record_observation(
     let reset = entry
         .observations
         .back()
-        .map(|previous| {
-            observation.remaining_percent - previous.remaining_percent >= RESET_JUMP_PERCENT
-        })
+        .map(|previous| starts_new_cycle(previous, &observation))
         .unwrap_or(false);
     if reset {
         entry.observations.clear();
@@ -689,6 +708,181 @@ mod tests {
         }
         let entry = history.window("codex", "five_hour").unwrap();
         assert_eq!(entry.observations.len(), 3);
+    }
+
+    fn obs_at(
+        minutes_after: i64,
+        remaining: f32,
+        resets_at: Option<DateTime<Utc>>,
+        base: DateTime<Utc>,
+    ) -> UsageObservation {
+        UsageObservation {
+            observed_at: base + chrono::Duration::minutes(minutes_after),
+            remaining_percent: remaining,
+            resets_at,
+        }
+    }
+
+    #[test]
+    fn light_use_reset_starts_a_new_cycle_when_reset_time_passes() {
+        let base = base_time();
+        let first_reset = base + chrono::Duration::minutes(30);
+        let next_reset = first_reset + chrono::Duration::days(7);
+        let mut history = UsageHistory {
+            version: HISTORY_VERSION,
+            windows: Vec::new(),
+        };
+        for (m, remaining) in [(0, 88.0), (10, 87.0), (20, 86.0)] {
+            record_observation(
+                &mut history,
+                "grok",
+                "weekly",
+                obs_at(m, remaining, Some(first_reset), base),
+                288,
+            );
+        }
+        history
+            .window_mut("grok", "weekly")
+            .notified
+            .push(ThresholdNotice {
+                threshold: 90.0,
+                cycle: "unknown".into(),
+            });
+        // The weekly window resets after light use: only a 14-point rise.
+        record_observation(
+            &mut history,
+            "grok",
+            "weekly",
+            obs_at(35, 100.0, Some(next_reset), base),
+            288,
+        );
+        let entry = history.window("grok", "weekly").unwrap();
+        assert_eq!(entry.observations.len(), 1);
+        assert_eq!(entry.observations[0].remaining_percent, 100.0);
+        assert_eq!(entry.observations[0].resets_at, Some(next_reset));
+        assert!(entry.notified.is_empty());
+    }
+
+    #[test]
+    fn reset_time_moving_before_it_passes_is_not_a_reset() {
+        let base = base_time();
+        let first_reset = base + chrono::Duration::hours(5);
+        let mut history = UsageHistory {
+            version: HISTORY_VERSION,
+            windows: Vec::new(),
+        };
+        for (m, remaining, reset) in [
+            (0, 80.0, first_reset),
+            (10, 79.0, first_reset),
+            (20, 81.0, first_reset + chrono::Duration::minutes(20)),
+        ] {
+            record_observation(
+                &mut history,
+                "claude",
+                "five_hour",
+                obs_at(m, remaining, Some(reset), base),
+                288,
+            );
+        }
+        assert_eq!(
+            history
+                .window("claude", "five_hour")
+                .unwrap()
+                .observations
+                .len(),
+            3
+        );
+    }
+
+    #[test]
+    fn passed_reset_with_same_reset_time_is_not_a_reset() {
+        let base = base_time();
+        let reset = base + chrono::Duration::minutes(15);
+        let mut history = UsageHistory {
+            version: HISTORY_VERSION,
+            windows: Vec::new(),
+        };
+        // Provider keeps reporting the old instant after it passed: no new
+        // cycle evidence, so the history stays whole.
+        for (m, remaining) in [(0, 60.0), (10, 59.0), (20, 61.0)] {
+            record_observation(
+                &mut history,
+                "codex",
+                "weekly",
+                obs_at(m, remaining, Some(reset), base),
+                288,
+            );
+        }
+        assert_eq!(
+            history
+                .window("codex", "weekly")
+                .unwrap()
+                .observations
+                .len(),
+            3
+        );
+    }
+
+    #[test]
+    fn small_rise_without_reset_times_is_not_a_reset() {
+        let base = base_time();
+        let mut history = UsageHistory {
+            version: HISTORY_VERSION,
+            windows: Vec::new(),
+        };
+        for (m, remaining) in [(0, 80.0), (10, 79.0), (20, 95.0)] {
+            record_observation(
+                &mut history,
+                "muse",
+                "weekly",
+                obs_at(m, remaining, None, base),
+                288,
+            );
+        }
+        assert_eq!(
+            history.window("muse", "weekly").unwrap().observations.len(),
+            3
+        );
+    }
+
+    #[test]
+    fn forecast_after_light_use_reset_sees_new_cycle_depletion() {
+        let base = base_time();
+        let first_reset = base + chrono::Duration::minutes(55);
+        let next_reset = first_reset + chrono::Duration::days(7);
+        let mut history = UsageHistory {
+            version: HISTORY_VERSION,
+            windows: Vec::new(),
+        };
+        // Last cycle: flat at ~85%, sampled every 5 minutes.
+        for i in 0..11 {
+            record_observation(
+                &mut history,
+                "grok",
+                "weekly",
+                obs_at(i * 5, 85.0, Some(first_reset), base),
+                288,
+            );
+        }
+        // New cycle: starts at 100% and burns 1 point every 5 minutes.
+        for i in 0..4 {
+            record_observation(
+                &mut history,
+                "grok",
+                "weekly",
+                obs_at(60 + i * 5, 100.0 - i as f32, Some(next_reset), base),
+                288,
+            );
+        }
+        let now = base + chrono::Duration::minutes(75);
+        let entry = history.window("grok", "weekly").unwrap();
+        assert_eq!(entry.observations.len(), 4);
+        let forecast = forecast_window(entry, now, DEFAULT_STALE_AFTER_SECS);
+        assert_eq!(forecast.status, ForecastStatus::Ok);
+        assert!(forecast.depleting, "new-cycle burn must read as depleting");
+        let rate = forecast.consumption_rate_percent_per_hour.unwrap();
+        assert!((rate + 12.0).abs() < 0.01, "rate was {rate}");
+        assert_eq!(forecast.resets_at, Some(next_reset));
     }
 
     #[test]
