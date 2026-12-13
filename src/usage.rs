@@ -697,12 +697,19 @@ pub struct UsageStore {
     seen_order: VecDeque<String>,
     jsonl_lines: u64,
     limits: Limits,
+    /// Source of "now" for the retention cutoff. Always the wall clock outside
+    /// tests; tests pin it so fixed fixture timestamps never age out.
+    clock: fn() -> DateTime<Utc>,
     extra_today: Vec<PathBuf>,
     alerted: VecDeque<String>,
 }
 
 impl UsageStore {
     pub fn open(paths: UsagePaths) -> Result<Self> {
+        Self::open_with_clock(paths, Utc::now)
+    }
+
+    fn open_with_clock(paths: UsagePaths, clock: fn() -> DateTime<Utc>) -> Result<Self> {
         let mut store = UsageStore {
             paths,
             sessions: Vec::new(),
@@ -710,6 +717,7 @@ impl UsageStore {
             seen_order: VecDeque::new(),
             jsonl_lines: 0,
             limits: default_limits(),
+            clock,
             extra_today: Vec::new(),
             alerted: VecDeque::new(),
         };
@@ -869,7 +877,7 @@ impl UsageStore {
     }
 
     fn enforce_bounds(&mut self) {
-        let cutoff = Utc::now() - self.limits.max_age;
+        let cutoff = (self.clock)() - self.limits.max_age;
         self.sessions
             .retain(|session| event_time(&session.event) >= cutoff);
         if self.sessions.len() > self.limits.max_sessions {
@@ -1985,8 +1993,60 @@ mod tests {
         }
     }
 
+    /// Fixtures are stamped 2026-11-12; the store's clock is pinned to the same
+    /// day so the 30-day retention never depends on when the suite runs.
+    fn fixture_now() -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339("2026-11-12T18:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
     fn store_in(dir: &Path) -> UsageStore {
-        UsageStore::open(UsagePaths::from_root(dir.join("agent-meter"))).unwrap()
+        UsageStore::open_with_clock(UsagePaths::from_root(dir.join("agent-meter")), fixture_now)
+            .unwrap()
+    }
+
+    #[test]
+    fn sessions_older_than_the_retention_window_are_purged() {
+        fn after_retention() -> DateTime<Utc> {
+            fixture_now() + ChronoDuration::days(MAX_AGE_DAYS)
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let old = event_with(
+            "homelabdesktop",
+            "codex",
+            "s-old",
+            1,
+            "2026-11-12T15:00:00Z",
+            Some(10),
+            Some(5),
+        );
+        let recent = event_with(
+            "homelabdesktop",
+            "codex",
+            "s-recent",
+            1,
+            "2026-11-12T18:00:00Z",
+            Some(10),
+            Some(5),
+        );
+        {
+            let mut store = store_in(dir.path());
+            accept(&mut store, &old);
+            accept(&mut store, &recent);
+            assert_eq!(store.sessions.len(), 2);
+        }
+        // Reopened exactly MAX_AGE_DAYS later: the cutoff is inclusive, so the
+        // session stamped at the cutoff survives and the older one is dropped.
+        let paths = UsagePaths::from_root(dir.path().join("agent-meter"));
+        let mut store = UsageStore::open_with_clock(paths, after_retention).unwrap();
+        store.enforce_bounds();
+        let kept: Vec<&str> = store
+            .sessions
+            .iter()
+            .map(|session| session.event.session_id.as_str())
+            .collect();
+        assert_eq!(kept, vec!["s-recent"]);
     }
 
     fn accept(store: &mut UsageStore, event: &UsageEvent) -> IngestResult {
