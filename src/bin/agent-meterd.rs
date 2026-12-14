@@ -783,8 +783,7 @@ fn apply_file_staleness(
     }
     let too_old = max_age_seconds > 0
         && modified.is_some_and(|ts| {
-            now.signed_duration_since(ts)
-                > Duration::seconds(i64::try_from(max_age_seconds).unwrap_or(i64::MAX))
+            i128::from(now.signed_duration_since(ts).num_seconds()) > i128::from(max_age_seconds)
         });
     let reset_passed = provider
         .windows
@@ -2360,6 +2359,18 @@ mod tests {
         let out = apply_file_staleness(provider, Some(now - Duration::days(3)), 1800, now);
         assert_eq!(out.status, "unavailable");
         assert_eq!(out.updated_at, None);
+    }
+
+    #[test]
+    fn huge_file_max_age_does_not_panic() {
+        let now = Utc::now();
+        let out = apply_file_staleness(
+            fresh_provider("claude", 40.0),
+            Some(now - Duration::days(3)),
+            u64::MAX,
+            now,
+        );
+        assert_eq!(out.status, "fresh");
     }
 
     fn echo_provider(provider: &ProviderState) -> Source {
