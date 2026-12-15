@@ -722,7 +722,9 @@ age or the ended period. A reset instant already in the past is omitted.
 You can tune the age boundary with `AGENT_METER_GROK_MAX_AGE_SECONDS`
 (default 1800) and the startup deadline with
 `AGENT_METER_GROK_REFRESH_TIMEOUT_SECONDS` (default 20, so it finishes inside
-the daemon's default command timeout). Override the CLI with
+the daemon's default command timeout). A blank, non-numeric, `nan`, `inf`,
+zero, or negative value for either one uses the default, so a bad value
+cannot make an old snapshot look fresh. Override the CLI with
 `AGENT_METER_GROK_BIN` (otherwise `grok` on `PATH`, then `~/.grok/bin/grok`).
 A log that still has no billing records after that attempt is `unavailable`.
 Stale means usage data needs refreshing, not that the saved Grok sign-in has
@@ -741,7 +743,9 @@ or usage-dashboard information if you need an alternative source.
 
 Agent Meter prefers the read-only `muse usage --json` command, available in
 Muse 1.4.15. Set `AGENT_METER_MUSE_BIN` to override the executable and
-`AGENT_METER_MUSE_TIMEOUT` to override its timeout (default 20 seconds).
+`AGENT_METER_MUSE_TIMEOUT` to override its timeout (default 20 seconds). Like
+`AGENT_METER_MUSE_MAX_AGE_SECONDS` and the probe timeout, a non-numeric,
+`nan`, `inf`, zero, or negative value uses the default.
 
 The command's JSON has `schemaVersion: 1` and an `allowance` object with
 `window`, `weekly`, and `asOfMs`. Each window supplies `usedPercent` and
