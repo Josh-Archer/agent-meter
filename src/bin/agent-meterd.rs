@@ -1,4 +1,4 @@
-use agent_meter::forecast::NotifySink;
+use agent_meter::forecast::{ForecastConfig, NotifySink};
 use agent_meter::usage::{self, UsageStore};
 use agent_meter::{
     forecast, runtime_state_path, write_state, AgentMeterState, ProviderState, UsageWindow,
@@ -58,52 +58,6 @@ fn default_refresh_seconds() -> u64 {
 
 fn default_command_timeout_seconds() -> u64 {
     30
-}
-
-fn default_max_observations() -> usize {
-    forecast::DEFAULT_MAX_OBSERVATIONS
-}
-
-fn default_stale_after_seconds() -> i64 {
-    forecast::DEFAULT_STALE_AFTER_SECS
-}
-
-/// Opt-in quota-exhaustion forecasting. Disabled by default: set
-/// `enabled = true` to record the bounded local usage history, and list
-/// `notify_thresholds` to also receive threshold notifications.
-#[derive(Debug, Clone, Deserialize)]
-struct ForecastConfig {
-    #[serde(default)]
-    enabled: bool,
-    #[serde(default = "default_max_observations")]
-    max_observations_per_window: usize,
-    #[serde(default = "default_stale_after_seconds")]
-    stale_after_seconds: i64,
-    /// Remaining-percent thresholds that trigger a notification, for example
-    /// `[25.0, 10.0, 5.0]`. Empty disables notifications.
-    #[serde(default)]
-    notify_thresholds: Vec<f32>,
-    /// Override for the usage-history file. Defaults to
-    /// `$XDG_STATE_HOME/agent-meter/usage-history.json`.
-    #[serde(default)]
-    history_path: Option<PathBuf>,
-    /// Override for the notifications log. Defaults to
-    /// `$XDG_STATE_HOME/agent-meter/notifications.jsonl`.
-    #[serde(default)]
-    notifications_path: Option<PathBuf>,
-}
-
-impl Default for ForecastConfig {
-    fn default() -> Self {
-        ForecastConfig {
-            enabled: false,
-            max_observations_per_window: default_max_observations(),
-            stale_after_seconds: default_stale_after_seconds(),
-            notify_thresholds: Vec::new(),
-            history_path: None,
-            notifications_path: None,
-        }
-    }
 }
 
 /// Enough overlap for the usual adapter set without stacking every CLI at once.
@@ -206,9 +160,7 @@ fn window(
 }
 
 fn config_path() -> PathBuf {
-    dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("agent-meter/sources.json")
+    forecast::default_config_path()
 }
 
 fn default_ingest_tokens_path() -> PathBuf {
@@ -1389,10 +1341,7 @@ fn write_stable_json(state: &AgentMeterState) {
 }
 
 fn forecast_history_path(config: &ForecastConfig) -> PathBuf {
-    config
-        .history_path
-        .clone()
-        .unwrap_or_else(forecast::default_history_path)
+    config.resolved_history_path()
 }
 
 fn load_forecast_history(config: &ForecastConfig) -> forecast::UsageHistory {

@@ -169,8 +169,11 @@ zero remaining, then compare against the provider's reset time:
 | `stale` | The newest observation is older than `stale_after_seconds`; no guess is made. |
 | `uncertain` | A trend exists but the linear fit is too noisy (R² < 0.5) to trust. |
 
-`agent-meter --json` attaches the forecast to each window when history is
-available:
+`agent-meter --json` attaches the forecast to each window when forecasting is
+enabled and history is available. It reads the same `forecast` section as the
+daemon (`enabled`, `history_path`, `stale_after_seconds`) from
+`$XDG_CONFIG_HOME/agent-meter/sources.json`, or from `--config <PATH>` when the
+daemon runs with a custom config:
 
 ```json
 {

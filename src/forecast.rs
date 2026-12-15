@@ -469,6 +469,98 @@ pub fn forecasts_for_json(
         .collect()
 }
 
+fn default_max_observations() -> usize {
+    DEFAULT_MAX_OBSERVATIONS
+}
+
+fn default_stale_after_seconds() -> i64 {
+    DEFAULT_STALE_AFTER_SECS
+}
+
+/// Opt-in quota-exhaustion forecasting: the `forecast` section of
+/// `sources.json`. Disabled by default: set `enabled = true` to record the
+/// bounded local usage history, and list `notify_thresholds` to also receive
+/// threshold notifications.
+///
+/// Shared by the daemon (which records history) and `agent-meter --json`
+/// (which attaches forecasts), so both read the same history file with the
+/// same staleness bound.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ForecastConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_max_observations")]
+    pub max_observations_per_window: usize,
+    #[serde(default = "default_stale_after_seconds")]
+    pub stale_after_seconds: i64,
+    /// Remaining-percent thresholds that trigger a notification, for example
+    /// `[25.0, 10.0, 5.0]`. Empty disables notifications.
+    #[serde(default)]
+    pub notify_thresholds: Vec<f32>,
+    /// Override for the usage-history file. Defaults to
+    /// `$XDG_STATE_HOME/agent-meter/usage-history.json`.
+    #[serde(default)]
+    pub history_path: Option<PathBuf>,
+    /// Override for the notifications log. Defaults to
+    /// `$XDG_STATE_HOME/agent-meter/notifications.jsonl`.
+    #[serde(default)]
+    pub notifications_path: Option<PathBuf>,
+}
+
+impl Default for ForecastConfig {
+    fn default() -> Self {
+        ForecastConfig {
+            enabled: false,
+            max_observations_per_window: default_max_observations(),
+            stale_after_seconds: default_stale_after_seconds(),
+            notify_thresholds: Vec::new(),
+            history_path: None,
+            notifications_path: None,
+        }
+    }
+}
+
+impl ForecastConfig {
+    /// The configured history file, or the default under `$XDG_STATE_HOME`.
+    pub fn resolved_history_path(&self) -> PathBuf {
+        self.history_path
+            .clone()
+            .unwrap_or_else(default_history_path)
+    }
+}
+
+/// Default daemon config path: `$XDG_CONFIG_HOME/agent-meter/sources.json`.
+pub fn default_config_path() -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("agent-meter/sources.json")
+}
+
+/// Parse only the `forecast` section of a `sources.json` document. Other
+/// fields are ignored; a missing section yields the (disabled) default.
+pub fn forecast_config_from_str(raw: &str) -> Result<ForecastConfig> {
+    #[derive(Deserialize)]
+    struct Section {
+        #[serde(default)]
+        forecast: ForecastConfig,
+    }
+    let section: Section = serde_json::from_str(raw)?;
+    Ok(section.forecast)
+}
+
+/// Load the `forecast` section from `sources.json`. A missing file yields the
+/// default, which has forecasting disabled, matching the daemon.
+pub fn load_forecast_config(path: &Path) -> Result<ForecastConfig> {
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ForecastConfig::default())
+        }
+        Err(err) => return Err(err).with_context(|| format!("reading {}", path.display())),
+    };
+    forecast_config_from_str(&raw).with_context(|| format!("parsing {}", path.display()))
+}
+
 /// Resolve the default usage-history path from explicit env values, mirroring
 /// the stable state location: `$XDG_STATE_HOME/agent-meter/usage-history.json`.
 pub fn history_path_from(xdg_state_home: Option<OsString>, home: Option<OsString>) -> PathBuf {
@@ -579,6 +671,32 @@ impl NotifySink for VecSink {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn forecast_config_reads_only_the_forecast_section() {
+        let config = forecast_config_from_str(
+            r#"{"refresh_seconds": 900, "sources": [{"id": "x"}],
+                "forecast": {"enabled": true, "stale_after_seconds": 3600,
+                             "history_path": "/tmp/h.json"}}"#,
+        )
+        .unwrap();
+        assert!(config.enabled);
+        assert_eq!(config.stale_after_seconds, 3600);
+        assert_eq!(config.resolved_history_path(), PathBuf::from("/tmp/h.json"));
+        assert_eq!(config.max_observations_per_window, DEFAULT_MAX_OBSERVATIONS);
+
+        let defaulted = forecast_config_from_str(r#"{"sources": []}"#).unwrap();
+        assert!(!defaulted.enabled);
+        assert_eq!(defaulted.stale_after_seconds, DEFAULT_STALE_AFTER_SECS);
+        assert_eq!(defaulted.history_path, None);
+    }
+
+    #[test]
+    fn missing_config_file_disables_forecasting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = load_forecast_config(&tmp.path().join("sources.json")).unwrap();
+        assert!(!config.enabled);
+    }
+
     use super::*;
     use chrono::TimeZone;
 
