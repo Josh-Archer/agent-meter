@@ -382,14 +382,16 @@ pub fn parse_since(spec: &str, now: DateTime<Utc>) -> std::result::Result<DateTi
         return Err("--since duration must be zero or positive".into());
     }
     let duration = match unit.to_ascii_lowercase().as_str() {
-        "s" => ChronoDuration::seconds(number),
-        "m" => ChronoDuration::minutes(number),
-        "h" => ChronoDuration::hours(number),
-        "d" => ChronoDuration::days(number),
-        "w" => ChronoDuration::weeks(number),
+        "s" => ChronoDuration::try_seconds(number),
+        "m" => ChronoDuration::try_minutes(number),
+        "h" => ChronoDuration::try_hours(number),
+        "d" => ChronoDuration::try_days(number),
+        "w" => ChronoDuration::try_weeks(number),
         _ => return Err(format!("--since unit in {spec} must be s, m, h, d, or w")),
     };
-    Ok(now - duration)
+    duration
+        .and_then(|duration| now.checked_sub_signed(duration))
+        .ok_or_else(|| format!("--since {spec} is out of range"))
 }
 
 pub fn parse_payload(bytes: &[u8]) -> std::result::Result<Vec<UsageEvent>, UsageReject> {
@@ -2522,6 +2524,29 @@ mod tests {
         assert_eq!(report.groups.len(), 1);
         assert_eq!(report.groups[0].key, "host-b");
         assert_eq!(report.totals.input_tokens, Some(4));
+    }
+
+    #[test]
+    fn parse_since_rejects_out_of_range_durations_without_panicking() {
+        let now = DateTime::parse_from_rfc3339("2026-11-12T16:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        for spec in [
+            "9223372036854775807s",
+            "9223372036854775807m",
+            "9223372036854775807h",
+            "99999999999999d",
+            "9223372036854775807w",
+            "99999999999d",
+        ] {
+            let err = parse_since(spec, now).expect_err(spec);
+            assert!(err.contains("out of range"), "{spec}: {err}");
+        }
+        assert_eq!(
+            parse_since("24h", now).unwrap().to_rfc3339(),
+            "2026-11-11T16:00:00+00:00"
+        );
+        assert_eq!(parse_since("0s", now).unwrap(), now);
     }
 
     #[test]
