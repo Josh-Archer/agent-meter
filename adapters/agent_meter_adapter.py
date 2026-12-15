@@ -82,24 +82,35 @@ def unavailable(
     }
 
 
+def _epoch_reset(value: int | float | str) -> dt.datetime | None:
+    """Parse an epoch reset in seconds or milliseconds.
+
+    Bools, non-finite numbers, and non-positive epochs are "no reset"
+    sentinels, not real instants in 1970, so they return None.
+    """
+    val = float(value)
+    if not math.isfinite(val) or val <= 0:
+        return None
+    if val > 1e11:
+        val /= 1000.0
+    return dt.datetime.fromtimestamp(val, tz=dt.UTC)
+
+
 def reset_label(timestamp: int | float | str | None) -> tuple[str | None, str | None]:
-    if timestamp is None:
+    if timestamp is None or isinstance(timestamp, bool):
         return None, None
     try:
+        parsed: dt.datetime | None
         if isinstance(timestamp, str):
             try:
                 parsed = dt.datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
             except ValueError:
-                val = float(timestamp)
-                if val > 1e11:
-                    val /= 1000.0
-                parsed = dt.datetime.fromtimestamp(val, tz=dt.UTC)
+                parsed = _epoch_reset(timestamp)
         else:
-            val = float(timestamp)
-            if val > 1e11:
-                val /= 1000.0
-            parsed = dt.datetime.fromtimestamp(val, tz=dt.UTC)
+            parsed = _epoch_reset(timestamp)
     except (TypeError, ValueError, OverflowError, OSError):
+        return None, None
+    if parsed is None:
         return None, None
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=dt.UTC)
