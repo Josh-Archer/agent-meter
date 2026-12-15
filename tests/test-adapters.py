@@ -1235,6 +1235,53 @@ def test_grok_marks_old_snapshot_stale() -> None:
     assert "old" in state["detail"]
 
 
+_SECONDS_KNOBS = (
+    ("AGENT_METER_GROK_MAX_AGE_SECONDS", "_grok_max_age_seconds", 1800.0),
+    ("AGENT_METER_GROK_REFRESH_TIMEOUT_SECONDS", "_grok_refresh_timeout_seconds", 20.0),
+    ("AGENT_METER_MUSE_MAX_AGE_SECONDS", "_muse_max_age_seconds", 1800.0),
+    ("AGENT_METER_MUSE_TIMEOUT", "_muse_timeout_seconds", 20.0),
+    ("AGENT_METER_MUSE_PROBE_TIMEOUT_SECONDS", "_muse_probe_timeout_seconds", 120.0),
+)
+
+
+def test_seconds_env_knobs_reject_non_finite_and_non_positive() -> None:
+    """nan/inf/negative/zero must not reach staleness checks or deadlines (#93)."""
+    for name, helper, default in _SECONDS_KNOBS:
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(name, None)
+            assert getattr(adapter, helper)() == default, (name, "unset")
+            for bad in ("", "  ", "abc", "30s", "nan", "NaN", "inf", "-inf", "Infinity", "0", "-5", "1e400"):
+                os.environ[name] = bad
+                assert getattr(adapter, helper)() == default, (name, bad)
+            os.environ[name] = " 12.5 "
+            assert getattr(adapter, helper)() == 12.5, name
+
+
+def test_grok_and_muse_old_snapshots_stay_stale_with_bad_max_age() -> None:
+    """A 24h-old snapshot must not be reported fresh because max age is nan/inf."""
+    now = adapter.dt.datetime(2026, 12, 15, 12, tzinfo=adapter.dt.UTC)
+    records = [{"ts": "2026-12-14T12:00:00Z", "msg": "billing: fetched credits config", "ctx": {"config": {
+        "creditUsagePercent": 40,
+        "billingPeriodEnd": "2026-12-20T00:00:00Z",
+    }}}]
+    usage = _observed_muse_usage()
+    muse_now = _ms(usage["observedAtMs"]) + adapter.dt.timedelta(hours=1)
+    for bad in ("nan", "inf", "-1", "0"):
+        with patch.dict(os.environ, {
+            "AGENT_METER_GROK_MAX_AGE_SECONDS": bad,
+            "AGENT_METER_MUSE_MAX_AGE_SECONDS": bad,
+        }):
+            grok_state = adapter.normalize_grok(records, now=now)
+            assert grok_state["status"] == "stale", bad
+            assert "old" in grok_state["detail"], bad
+            muse_state = adapter.normalize_muse(usage, now=muse_now)
+            assert muse_state["status"] == "stale", bad
+            assert "minutes old" in muse_state["detail"], bad
+    # A fresh snapshot is still fresh when the knob falls back to its default.
+    with patch.dict(os.environ, {"AGENT_METER_GROK_MAX_AGE_SECONDS": "nan"}):
+        fresh = adapter.normalize_grok(records, now=adapter.dt.datetime(2026, 12, 14, 12, 5, tzinfo=adapter.dt.UTC))
+        assert fresh["status"] == "fresh"
+
 def test_grok_never_infers_quota_from_auth_file() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         grok_dir = os.path.join(tmp, ".grok")
@@ -2935,6 +2982,8 @@ if __name__ == "__main__":
     test_omp_grok_shared_statuses()
     test_grok_ended_period_is_stale_without_past_reset()
     test_grok_marks_old_snapshot_stale()
+    test_seconds_env_knobs_reject_non_finite_and_non_positive()
+    test_grok_and_muse_old_snapshots_stay_stale_with_bad_max_age()
     test_grok_never_infers_quota_from_auth_file()
     test_grok_omp_data_is_always_fresh()
     test_grok_omp_live_fetch_ignores_payload_age()
