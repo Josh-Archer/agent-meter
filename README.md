@@ -300,7 +300,7 @@ and `session_id` do not contain `|`.
 | `started_at`, `ended_at`, `duration_ms` | RFC3339 or integer milliseconds, or `null`. |
 | `models` | The full model list for the session so far, at most 64 rows, one row per model id. |
 | `models[].input_tokens` and the other counts | Integer ≥ 0, or `null`. `input_tokens` excludes both cache fields. |
-| `cost_usd` | Non-negative USD, or `null`. |
+| `cost_usd` | Non-negative USD up to 1,000,000,000 per model row, or `null`. A larger value is rejected. |
 | `cost_source` | `harness` or `estimated` when `cost_usd` is a number. `none` when `cost_usd` is `null`. |
 | `dispatch_run_id` | Dispatch run id, or `null`. Not a path. |
 | `repo` | `owner/name` or a single segment, or `null`. |

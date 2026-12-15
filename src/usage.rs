@@ -53,6 +53,11 @@ pub const MAX_JSONL_LINES: u64 = 8192;
 pub const MAX_AGE_DAYS: i64 = 30;
 pub const MAX_ARCHIVE_FILES: usize = 1024;
 const MAX_MODELS: usize = 64;
+/// Largest `cost_usd` accepted for one model row in one session snapshot.
+///
+/// No real session costs anywhere near this, and it keeps report totals
+/// finite: `MAX_SESSIONS * MAX_MODELS * MAX_COST_USD` is far below `f64::MAX`.
+pub const MAX_COST_USD: f64 = 1_000_000_000.0;
 const INDEX_VERSION: u8 = 1;
 
 const FORBIDDEN_KEYS: &[&str] = &[
@@ -556,7 +561,7 @@ fn validate_model(model: &ModelUsage) -> std::result::Result<(), UsageReject> {
     match (model.cost_usd, model.cost_source) {
         (None, CostSource::None) => Ok(()),
         (Some(cost), CostSource::Harness | CostSource::Estimated)
-            if cost.is_finite() && cost >= 0.0 =>
+            if cost.is_finite() && (0.0..=MAX_COST_USD).contains(&cost) =>
         {
             Ok(())
         }
@@ -564,6 +569,9 @@ fn validate_model(model: &ModelUsage) -> std::result::Result<(), UsageReject> {
         (Some(_), CostSource::None) => Err(schema_err(
             "cost_source must be harness or estimated when cost_usd is set",
         )),
+        (Some(cost), _) if cost.is_finite() && cost > MAX_COST_USD => Err(schema_err(format!(
+            "cost_usd must be at most {MAX_COST_USD} USD per model"
+        ))),
         (Some(_), _) => Err(schema_err(
             "cost_usd must be a non-negative finite number or null",
         )),
@@ -1346,6 +1354,13 @@ impl CostAcc {
 
     fn finish(&self, incomplete: &mut Vec<String>) -> Option<f64> {
         if !self.known {
+            return None;
+        }
+        // Rows stored before the ingest ceiling can still sum past f64::MAX.
+        // JSON has no infinity (serde_json writes null), so report the total
+        // as unknown and flag it rather than look like "no cost reported".
+        if !self.sum.is_finite() {
+            incomplete.push("cost_usd".into());
             return None;
         }
         if self.missing {
@@ -2383,6 +2398,76 @@ mod tests {
         assert!(parse_payload(&serde_json::to_vec(&event).unwrap()).is_err());
         event.models[0].cost_source = CostSource::Harness;
         assert!(parse_payload(&serde_json::to_vec(&event).unwrap()).is_ok());
+    }
+
+    #[test]
+    fn cost_above_the_ceiling_is_rejected() {
+        let mut event = event_with(
+            "host-a",
+            "claude",
+            "session-1",
+            1,
+            "2026-11-12T15:00:00Z",
+            Some(1),
+            Some(1),
+        );
+        event.models[0].cost_source = CostSource::Harness;
+        event.models[0].cost_usd = Some(MAX_COST_USD);
+        assert!(parse_payload(&serde_json::to_vec(&event).unwrap()).is_ok());
+        event.models[0].cost_usd = Some(1.7e308);
+        let err = parse_payload(&serde_json::to_vec(&event).unwrap()).unwrap_err();
+        assert!(matches!(err, UsageReject::Schema(ref msg) if msg.contains("at most")));
+    }
+
+    #[test]
+    fn overflowing_stored_costs_report_null_and_flag_incomplete() {
+        // Rows stored before the ingest ceiling (the index is not re-validated
+        // on load) can still sum past f64::MAX.
+        let mut events = Vec::new();
+        for session in ["s-1", "s-2"] {
+            let mut event = event_with(
+                "host-a",
+                "claude",
+                session,
+                1,
+                "2026-11-12T15:00:00Z",
+                Some(10),
+                Some(5),
+            );
+            event.models[0].cost_source = CostSource::Harness;
+            event.models[0].cost_usd = Some(1.7e308);
+            events.push(event);
+        }
+        let refs: Vec<&UsageEvent> = events.iter().collect();
+        let totals = totals_for_events(&refs);
+        assert_eq!(totals.cost_usd, None);
+        assert!(totals.incomplete.iter().any(|field| field == "cost_usd"));
+        assert_eq!(totals.input_tokens, Some(20));
+        let value = serde_json::to_value(&totals).unwrap();
+        assert!(value["cost_usd"].is_null());
+    }
+
+    #[test]
+    fn finite_costs_still_sum() {
+        let mut events = Vec::new();
+        for (session, cost) in [("s-1", 0.25), ("s-2", 1.5)] {
+            let mut event = event_with(
+                "host-a",
+                "claude",
+                session,
+                1,
+                "2026-11-12T15:00:00Z",
+                Some(1),
+                Some(1),
+            );
+            event.models[0].cost_source = CostSource::Estimated;
+            event.models[0].cost_usd = Some(cost);
+            events.push(event);
+        }
+        let refs: Vec<&UsageEvent> = events.iter().collect();
+        let totals = totals_for_events(&refs);
+        assert_eq!(totals.cost_usd, Some(1.75));
+        assert!(!totals.incomplete.iter().any(|field| field == "cost_usd"));
     }
 
     #[test]
