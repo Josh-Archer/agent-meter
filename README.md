@@ -125,6 +125,22 @@ breaking changes are made.
 | `providers[].reason` | `string?` | Machine-readable cause when no quota sample exists, for example `cli_not_installed`. Absent for a normal reading, including a real 0% remaining. |
 | `providers[].windows[].forecast` | `object?` | Quota-exhaustion forecast (see below). Absent when forecasting is disabled or no history exists yet. |
 
+### A stopped daemon reads as stale
+
+`agent-meterd` rewrites both state files on every refresh, so `agent-meter
+--json` treats an old document as one left behind by a daemon that stopped
+(crash, stopped unit, or a reboot before the user service starts). If the
+document is older than the max age, every provider that is still `available`
+comes out with `stale: true` and keeps its last `remaining_percent` and
+`updated_at`. The runtime state is dated by `generated_at` or its file mtime,
+whichever is newer. The stable file and `--state` JSON output are dated by
+their file mtime.
+
+The max age is three refresh intervals (`refresh_seconds` in
+`$XDG_CONFIG_HOME/agent-meter/sources.json`, default 60), and never less than
+600 seconds. `AGENT_METER_STATE_MAX_AGE_SECONDS` overrides it; `0` turns the
+check off.
+
 ## Quota forecasting
 
 The daemon can keep a bounded, credential-free local usage history and
