@@ -828,19 +828,33 @@ def agy() -> dict[str, Any]:
         )
 
 
-def _grok_max_age_seconds() -> float:
+def _env_positive_seconds(name: str, default: float) -> float:
+    """A positive, finite number of seconds from ``name``, else ``default``.
+
+    ``float()`` accepts ``nan``, ``inf`` and negatives. A ``nan`` or ``inf``
+    max age would make an old snapshot look fresh forever, and a ``nan``, zero
+    or negative timeout would end a refresh at once. Missing, blank,
+    non-numeric, non-finite and non-positive values all fall back.
+    """
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
     try:
-        return float(os.environ.get("AGENT_METER_GROK_MAX_AGE_SECONDS", "1800"))
+        value = float(raw)
     except ValueError:
-        return 1800.0
+        return default
+    if not math.isfinite(value) or value <= 0:
+        return default
+    return value
+
+
+def _grok_max_age_seconds() -> float:
+    return _env_positive_seconds("AGENT_METER_GROK_MAX_AGE_SECONDS", 1800.0)
 
 
 def _grok_refresh_timeout_seconds() -> float:
     """Stay inside agent-meterd's default 30s command timeout."""
-    try:
-        return float(os.environ.get("AGENT_METER_GROK_REFRESH_TIMEOUT_SECONDS", "20"))
-    except ValueError:
-        return 20.0
+    return _env_positive_seconds("AGENT_METER_GROK_REFRESH_TIMEOUT_SECONDS", 20.0)
 
 
 def _parse_utc(value: Any) -> dt.datetime | None:
@@ -1574,31 +1588,16 @@ def uuid7() -> str:
 
 
 def _muse_max_age_seconds() -> float:
-    try:
-        return float(os.environ.get("AGENT_METER_MUSE_MAX_AGE_SECONDS", "1800"))
-    except ValueError:
-        return 1800.0
+    return _env_positive_seconds("AGENT_METER_MUSE_MAX_AGE_SECONDS", 1800.0)
 
 
 def _muse_timeout_seconds() -> float:
-    try:
-        return float(os.environ.get("AGENT_METER_MUSE_TIMEOUT", "20"))
-    except ValueError:
-        return 20.0
+    return _env_positive_seconds("AGENT_METER_MUSE_TIMEOUT", 20.0)
 
 
 def _muse_probe_timeout_seconds() -> float:
     """Probe deadline. ``AGENT_METER_MUSE_PROBE_TIMEOUT_SECONDS`` overrides the 120s default."""
-    raw = os.environ.get("AGENT_METER_MUSE_PROBE_TIMEOUT_SECONDS")
-    if raw is None or not raw.strip():
-        return _MUSE_PROBE_TIMEOUT_SECONDS
-    try:
-        value = float(raw)
-    except ValueError:
-        return _MUSE_PROBE_TIMEOUT_SECONDS
-    if value <= 0 or value != value or value == float("inf"):
-        return _MUSE_PROBE_TIMEOUT_SECONDS
-    return value
+    return _env_positive_seconds("AGENT_METER_MUSE_PROBE_TIMEOUT_SECONDS", _MUSE_PROBE_TIMEOUT_SECONDS)
 
 
 def _muse_state_dir() -> str:
