@@ -154,7 +154,21 @@ enum Source {
         timeout_seconds: Option<u64>,
     },
     /// Read a normalized ProviderState JSON document from disk.
-    File { path: PathBuf },
+    ///
+    /// The writer (for example the Claude Code status-line helper) only
+    /// rewrites the file when its agent runs, so a fresh-looking reading can
+    /// sit unchanged for days. It is published as stale once the file is older
+    /// than `max_age_seconds` (default 1800, `0` turns the age check off) or
+    /// once any window's `resets_at` has passed.
+    File {
+        path: PathBuf,
+        #[serde(default, alias = "max_age")]
+        max_age_seconds: Option<u64>,
+    },
+}
+
+fn default_file_max_age_seconds() -> u64 {
+    1800
 }
 
 fn default_sources() -> Vec<Source> {
@@ -299,7 +313,7 @@ struct SourceWatch {
 fn arm_source_watch(config: &Config) -> Option<SourceWatch> {
     let mut dirs: HashMap<PathBuf, HashSet<std::ffi::OsString>> = HashMap::new();
     for source in &config.sources {
-        if let Source::File { path } = source {
+        if let Source::File { path, .. } = source {
             let Some(name) = path.file_name() else {
                 continue;
             };
@@ -699,7 +713,7 @@ fn source_matches_provider(
     }
     match source {
         Source::Mock { provider } => normalize_provider_key(&provider.id) == target_key,
-        Source::File { path } => path
+        Source::File { path, .. } => path
             .file_stem()
             .and_then(|s| s.to_str())
             .is_some_and(|stem| normalize_provider_key(stem) == target_key),
@@ -751,6 +765,41 @@ fn mark_stale(mut provider: ProviderState, reason: &str) -> ProviderState {
     provider
 }
 
+/// A file source is only as fresh as its last write. Date the reading by the
+/// file's mtime instead of the daemon's clock, and mark it stale when the file
+/// is older than `max_age_seconds` (`0` skips that check) or a window's reset
+/// time has already passed.
+fn apply_file_staleness(
+    mut provider: ProviderState,
+    modified: Option<chrono::DateTime<Utc>>,
+    max_age_seconds: u64,
+    now: chrono::DateTime<Utc>,
+) -> ProviderState {
+    if !keeps_last_good(&provider) {
+        return provider;
+    }
+    if provider.updated_at.is_none() {
+        provider.updated_at = modified;
+    }
+    let too_old = max_age_seconds > 0
+        && modified.is_some_and(|ts| {
+            i128::from(now.signed_duration_since(ts).num_seconds()) > i128::from(max_age_seconds)
+        });
+    let reset_passed = provider
+        .windows
+        .iter()
+        .any(|w| w.resets_at.is_some_and(|reset| reset <= now));
+    if provider.status == "stale" || !(too_old || reset_passed) {
+        return provider;
+    }
+    let reason = if reset_passed {
+        "a usage window has reset since this reading".to_owned()
+    } else {
+        format!("source file not updated for over {max_age_seconds}s")
+    };
+    mark_stale(provider, &reason)
+}
+
 fn provider_or_invalid(provider: ProviderState, fallback_hint: &str) -> SourceRefresh {
     match provider.validate() {
         Ok(()) => SourceRefresh::Document(provider),
@@ -784,11 +833,24 @@ fn refresh_source(
     }
     match source {
         Source::Mock { provider } => provider_or_invalid(provider.clone(), "mock"),
-        Source::File { path } => {
+        Source::File {
+            path,
+            max_age_seconds,
+        } => {
             let fallback_hint = format!("source-{index}");
             match std::fs::read_to_string(path) {
                 Ok(raw) => match serde_json::from_str::<ProviderState>(&raw) {
-                    Ok(provider) => provider_or_invalid(provider, &fallback_hint),
+                    Ok(provider) => {
+                        let modified = std::fs::metadata(path)
+                            .and_then(|meta| meta.modified())
+                            .ok()
+                            .map(chrono::DateTime::<Utc>::from);
+                        let max_age = max_age_seconds.unwrap_or_else(default_file_max_age_seconds);
+                        provider_or_invalid(
+                            apply_file_staleness(provider, modified, max_age, Utc::now()),
+                            &fallback_hint,
+                        )
+                    }
                     Err(_) => SourceRefresh::Failed {
                         hint: fallback_hint,
                         detail: "File adapter could not read normalized state".into(),
@@ -1139,7 +1201,7 @@ fn source_secondary_hints(source: &Source) -> Vec<String> {
     let mut hints = Vec::new();
     match source {
         Source::Mock { .. } => {}
-        Source::File { path } => {
+        Source::File { path, .. } => {
             if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
                 hints.push(normalize_id(stem));
             }
@@ -2114,7 +2176,10 @@ mod tests {
             max_concurrent_refreshes: default_max_concurrent_refreshes(),
             refresh_deadline_seconds: default_refresh_deadline_seconds(),
             forecast: ForecastConfig::default(),
-            sources: vec![Source::File { path: bad_file }],
+            sources: vec![Source::File {
+                path: bad_file,
+                max_age_seconds: None,
+            }],
         };
 
         let state = refresh(&config);
@@ -2192,6 +2257,120 @@ mod tests {
             reason: None,
             updated_at: None,
         }
+    }
+
+    fn file_source_config(path: &Path, max_age_seconds: Option<u64>) -> Config {
+        Config {
+            refresh_seconds: 60,
+            command_timeout_seconds: 5,
+            max_concurrent_refreshes: 1,
+            refresh_deadline_seconds: 5,
+            sources: vec![Source::File {
+                path: path.to_path_buf(),
+                max_age_seconds,
+            }],
+            forecast: ForecastConfig::default(),
+        }
+    }
+
+    fn set_mtime(path: &Path, age: StdDuration) {
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(std::time::SystemTime::now() - age)
+            .unwrap();
+    }
+
+    #[test]
+    fn file_source_older_than_max_age_is_published_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("claude.json");
+        std::fs::write(
+            &file,
+            serde_json::to_string(&fresh_provider("claude", 40.0)).unwrap(),
+        )
+        .unwrap();
+        set_mtime(&file, StdDuration::from_secs(2 * 3600));
+
+        let state = refresh(&file_source_config(&file, None));
+        let provider = &state.providers[0];
+        assert_eq!(provider.status, "stale");
+        assert_eq!(provider.windows[0].remaining_percent, Some(40.0));
+        let updated = provider.updated_at.expect("updated_at from mtime");
+        assert!(
+            Utc::now().signed_duration_since(updated) >= Duration::minutes(119),
+            "updated_at must be the file's mtime, not the refresh time: {updated}"
+        );
+    }
+
+    #[test]
+    fn file_source_with_past_reset_is_published_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("claude.json");
+        let mut provider = fresh_provider("claude", 40.0);
+        provider.windows[0].resets_at = Some(Utc::now() - Duration::minutes(5));
+        std::fs::write(&file, serde_json::to_string(&provider).unwrap()).unwrap();
+
+        let state = refresh(&file_source_config(&file, None));
+        assert_eq!(state.providers[0].status, "stale");
+        assert!(state.providers[0]
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("reset"));
+    }
+
+    #[test]
+    fn recent_file_source_stays_fresh_and_max_age_zero_disables_age_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("claude.json");
+        let mut provider = fresh_provider("claude", 40.0);
+        provider.windows[0].resets_at = Some(Utc::now() + Duration::hours(3));
+        std::fs::write(&file, serde_json::to_string(&provider).unwrap()).unwrap();
+
+        let state = refresh(&file_source_config(&file, None));
+        assert_eq!(state.providers[0].status, "fresh");
+
+        set_mtime(&file, StdDuration::from_secs(2 * 3600));
+        let state = refresh(&file_source_config(&file, Some(0)));
+        assert_eq!(state.providers[0].status, "fresh");
+        let state = refresh(&file_source_config(&file, Some(3 * 3600)));
+        assert_eq!(state.providers[0].status, "fresh");
+    }
+
+    #[test]
+    fn file_source_max_age_parses_from_config() {
+        let config: Config = serde_json::from_str(
+            r#"{"sources":[{"kind":"file","path":"/x/claude.json","max_age_seconds":600}]}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            config.sources[0],
+            Source::File {
+                max_age_seconds: Some(600),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn unavailable_file_document_is_not_marked_stale() {
+        let mut provider = fresh_provider("claude", 40.0);
+        provider.status = "unavailable".into();
+        let now = Utc::now();
+        let out = apply_file_staleness(provider, Some(now - Duration::days(3)), 1800, now);
+        assert_eq!(out.status, "unavailable");
+        assert_eq!(out.updated_at, None);
+    }
+
+    #[test]
+    fn huge_file_max_age_does_not_panic() {
+        let now = Utc::now();
+        let out = apply_file_staleness(
+            fresh_provider("claude", 40.0),
+            Some(now - Duration::days(3)),
+            u64::MAX,
+            now,
+        );
+        assert_eq!(out.status, "fresh");
     }
 
     fn echo_provider(provider: &ProviderState) -> Source {
@@ -2637,7 +2816,10 @@ mod tests {
                     args: vec!["2".into()],
                     timeout_seconds: Some(1),
                 },
-                Source::File { path: missing_file },
+                Source::File {
+                    path: missing_file,
+                    max_age_seconds: None,
+                },
                 zero_echo,
             ],
             forecast: ForecastConfig::default(),
@@ -2764,6 +2946,7 @@ mod tests {
                 },
                 Source::File {
                     path: PathBuf::from("/tmp/state/claude.json"),
+                    max_age_seconds: None,
                 },
             ],
             forecast: ForecastConfig::default(),
@@ -3033,7 +3216,10 @@ mod tests {
                     ],
                     timeout_seconds: Some(5),
                 },
-                Source::File { path: file.clone() },
+                Source::File {
+                    path: file.clone(),
+                    max_age_seconds: None,
+                },
             ],
             forecast: ForecastConfig::default(),
         };
@@ -3070,7 +3256,10 @@ mod tests {
             command_timeout_seconds: 5,
             max_concurrent_refreshes: 4,
             refresh_deadline_seconds: 5,
-            sources: vec![Source::File { path: file.clone() }],
+            sources: vec![Source::File {
+                path: file.clone(),
+                max_age_seconds: None,
+            }],
             forecast: ForecastConfig::default(),
         };
         let watch = arm_source_watch(&config).expect("inotify watch");

@@ -333,6 +333,23 @@ def test_reset_calendar_and_timezone() -> None:
         time.tzset()
 
 
+def test_codex_timeout_stays_inside_daemon_timeout() -> None:
+    previous = os.environ.pop("AGENT_METER_CODEX_TIMEOUT", None)
+    try:
+        # agent-meterd's default command timeout is 30s.
+        assert adapter._codex_timeout_seconds() == 20.0
+        for bad in ("soon", "", "nan", "inf", "-inf", "0", "-5"):
+            os.environ["AGENT_METER_CODEX_TIMEOUT"] = bad
+            assert adapter._codex_timeout_seconds() == 20.0, bad
+        os.environ["AGENT_METER_CODEX_TIMEOUT"] = "12.5"
+        assert adapter._codex_timeout_seconds() == 12.5
+    finally:
+        if previous is None:
+            os.environ.pop("AGENT_METER_CODEX_TIMEOUT", None)
+        else:
+            os.environ["AGENT_METER_CODEX_TIMEOUT"] = previous
+
+
 def test_reset_sentinels_are_not_1970_resets() -> None:
     """Bools, zero, negative and non-finite resets mean "no reset" (#89)."""
     for sentinel in (True, False, 0, 0.0, -1, -1_788_000_000, "0", "-5", "nan", "inf",
@@ -537,12 +554,16 @@ def test_non_finite_and_bool_numerics_never_fabricate_quota() -> None:
     assert frac is not None and frac["remaining_percent"] == 25.0
     for bad in (nan, inf, True):
         try:
-            adapter.normalize_copilot({"used": bad}, allowance=100)
+            adapter.normalize_copilot_quota(
+                {"quotaSnapshots": {"premium_interactions": {"remainingPercentage": bad}}}
+            )
         except ValueError:
             pass
         else:
-            raise AssertionError(f"copilot used={bad!r} must be rejected")
-    ok = adapter.normalize_copilot({"used": 25}, allowance=100)
+            raise AssertionError(f"copilot remainingPercentage={bad!r} must be rejected")
+    ok = adapter.normalize_copilot_quota(
+        {"quotaSnapshots": {"premium_interactions": {"remainingPercentage": 75}}}
+    )
     assert ok["windows"][0]["remaining_percent"] == 75.0
     now = adapter.dt.datetime(2026, 12, 1, tzinfo=adapter.dt.UTC)
     for observed in (nan, inf, 1e300):
@@ -1108,63 +1129,8 @@ def test_claude_marks_expired_state_stale() -> None:
 
 
 # ---------------------------------------------------------------------------
-# normalize_copilot
+# normalize_copilot_quota
 # ---------------------------------------------------------------------------
-
-def test_copilot_usage_items() -> None:
-    payload = {
-        "usageItems": [
-            {"date": "2026-08-01T00:00:00Z", "product": "copilot", "sku": "Copilot AI Credits", "grossQuantity": 180.0},
-            {"date": "2026-08-01T00:00:00Z", "product": "copilot", "sku": "Copilot Cloud Agent", "grossQuantity": 20.0},
-            {"date": "2026-07-01T00:00:00Z", "product": "copilot", "sku": "Copilot AI Credits", "quantity": 150.0},
-        ]
-    }
-    state = adapter.normalize_copilot(payload, allowance=300)
-    assert state["status"] == "fresh"
-    assert state["windows"][0]["remaining_percent"] == 33.3
-    assert "200.0 of 300 AI credits" in state["detail"]
-
-
-def test_copilot_with_allowance() -> None:
-    state = adapter.normalize_copilot({"total_credits": 12}, allowance=100)
-    assert state["windows"][0]["remaining_percent"] == 88.0
-    assert state["status"] == "fresh"
-
-
-def test_copilot_requires_explicit_allowance() -> None:
-    state = adapter.normalize_copilot({"total_credits": 150})
-    assert state["status"] == "unavailable"
-    assert "150.0 AI credits used" in state["detail"]
-    assert "copilot.json" in state["detail"]
-
-
-def test_copilot_no_credits_raises() -> None:
-    try:
-        adapter.normalize_copilot({})
-        assert False, "Expected ValueError"
-    except ValueError:
-        pass
-
-
-def test_copilot_allowance_clamps_to_zero() -> None:
-    state = adapter.normalize_copilot({"total_credits": 350}, allowance=300)
-    assert state["windows"][0]["remaining_percent"] == 0.0
-
-
-def test_copilot_total_premium_requests() -> None:
-    state = adapter.normalize_copilot({"total_premium_requests": 50}, allowance=200)
-    assert state["windows"][0]["remaining_percent"] == 75.0
-
-
-def test_copilot_official_undated_response() -> None:
-    state = adapter.normalize_copilot({"usageItems": [{
-        "product": "Copilot AI Credits",
-        "sku": "AI Credit",
-        "unitType": "ai-credits",
-        "grossQuantity": 75,
-    }]}, allowance=300)
-    assert state["windows"][0]["remaining_percent"] == 75.0
-
 
 def test_copilot_sdk_quota() -> None:
     state = adapter.normalize_copilot_quota({"quotaSnapshots": {
@@ -1291,15 +1257,6 @@ def test_grok_never_infers_quota_from_auth_file() -> None:
     assert failed_state["windows"][0].get("remaining_percent") is None
     assert "private@example.invalid" not in failed_state["detail"]
     assert "secret" not in failed_state["detail"]
-
-
-def test_copilot_env_allowance() -> None:
-    os.environ["AGENT_METER_COPILOT_ALLOWANCE"] = "500"
-    try:
-        state = adapter.normalize_copilot({"total_credits": 100}, allowance=500)
-        assert state["windows"][0]["remaining_percent"] == 80.0
-    finally:
-        del os.environ["AGENT_METER_COPILOT_ALLOWANCE"]
 
 
 # ---------------------------------------------------------------------------
@@ -2886,7 +2843,9 @@ def test_failing_adapter_and_real_zero_all_providers() -> None:
         assert "reason" not in agy_zero
         assert agy_zero["windows"][0]["remaining_percent"] == 0.0
 
-        copilot_zero = adapter.normalize_copilot({"total_credits": 300}, allowance=300)
+        copilot_zero = adapter.normalize_copilot_quota(
+            {"quotaSnapshots": {"premium_interactions": {"remainingPercentage": 0}}}
+        )
         assert copilot_zero["status"] == "fresh"
         assert "reason" not in copilot_zero
         assert copilot_zero["windows"][0]["remaining_percent"] == 0.0
@@ -2914,6 +2873,7 @@ def test_failing_adapter_and_real_zero_all_providers() -> None:
 
 if __name__ == "__main__":
     test_reset_calendar_and_timezone()
+    test_codex_timeout_stays_inside_daemon_timeout()
     test_reset_sentinels_are_not_1970_resets()
     test_copilot_reset_validity()
     test_codex()
@@ -2945,15 +2905,7 @@ if __name__ == "__main__":
     test_claude_reads_raw_statusline_json()
     test_claude_statusline_keeps_last_reading_without_rate_limits()
     test_claude_marks_expired_state_stale()
-    test_copilot_usage_items()
-    test_copilot_with_allowance()
-    test_copilot_requires_explicit_allowance()
-    test_copilot_no_credits_raises()
-    test_copilot_allowance_clamps_to_zero()
-    test_copilot_total_premium_requests()
-    test_copilot_official_undated_response()
     test_copilot_sdk_quota()
-    test_copilot_env_allowance()
     test_grok_billing_snapshot()
     test_omp_grok_usage_uses_shared_limit()
     test_omp_grok_shared_statuses()
