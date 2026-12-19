@@ -1,6 +1,6 @@
 use agent_meter::usage::{self, GroupBy, UsagePaths, UsageReport};
 use agent_meter::{read_state, runtime_state_path, stable_state_path, AgentMeterState, JsonOutput};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -40,50 +40,158 @@ fn attach_forecasts(output: &mut JsonOutput, config_path: &Path, now: chrono::Da
 }
 
 fn load_json_output_inner(custom_state: Option<&Path>) -> Result<JsonOutput, String> {
-    load_json_output_at(custom_state, &runtime_state_path(), &stable_state_path())
+    let max_age = state_max_age_seconds_from(
+        std::env::var("AGENT_METER_STATE_MAX_AGE_SECONDS").ok(),
+        fs::read_to_string(sources_config_path()).ok(),
+    );
+    load_json_output_at(
+        custom_state,
+        &runtime_state_path(),
+        &stable_state_path(),
+        Utc::now(),
+        max_age,
+    )
+}
+
+/// Default refresh interval of `agent-meterd` when `sources.json` does not set one.
+const DEFAULT_REFRESH_SECONDS: u64 = 60;
+/// Lower bound on the document age that marks a state file as left behind.
+const MIN_STATE_MAX_AGE_SECONDS: u64 = 600;
+
+fn sources_config_path() -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("agent-meter/sources.json")
+}
+
+/// How old a state document may get before its providers are reported stale.
+///
+/// `AGENT_METER_STATE_MAX_AGE_SECONDS` wins when it is a whole number; `0`
+/// disables the check. Otherwise the bound is three daemon refresh intervals
+/// (from `sources.json`, default 60s), and never less than 10 minutes.
+fn state_max_age_seconds_from(env: Option<String>, config: Option<String>) -> Option<u64> {
+    if let Some(raw) = env {
+        match raw.trim().parse::<u64>() {
+            Ok(0) => return None,
+            Ok(secs) => return Some(secs),
+            Err(_) => eprintln!(
+                "agent-meter: ignoring AGENT_METER_STATE_MAX_AGE_SECONDS={raw:?}; expected whole seconds"
+            ),
+        }
+    }
+    let refresh = config
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|value| value.get("refresh_seconds").and_then(|v| v.as_u64()))
+        .filter(|secs| *secs > 0)
+        .unwrap_or(DEFAULT_REFRESH_SECONDS);
+    Some(refresh.saturating_mul(3).max(MIN_STATE_MAX_AGE_SECONDS))
+}
+
+/// A parsed state document and the newest evidence of when it was written.
+struct LoadedState {
+    output: JsonOutput,
+    written_at: Option<DateTime<Utc>>,
+}
+
+fn file_mtime(path: &Path) -> Option<DateTime<Utc>> {
+    fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .map(DateTime::<Utc>::from)
+}
+
+fn newest(a: Option<DateTime<Utc>>, b: Option<DateTime<Utc>>) -> Option<DateTime<Utc>> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+fn from_daemon_state(state: &AgentMeterState, path: &Path) -> LoadedState {
+    LoadedState {
+        output: JsonOutput::from_state(state),
+        written_at: newest(Some(state.generated_at), file_mtime(path)),
+    }
+}
+
+/// Parse a public `JsonOutput` or an internal daemon state document.
+/// `JsonOutput` has no `generated_at`, so its file mtime dates it.
+fn parse_document(content: &str, path: &Path) -> Option<LoadedState> {
+    if let Ok(output) = serde_json::from_str::<JsonOutput>(content) {
+        return Some(LoadedState {
+            output,
+            written_at: file_mtime(path),
+        });
+    }
+    serde_json::from_str::<AgentMeterState>(content)
+        .ok()
+        .map(|state| from_daemon_state(&state, path))
+}
+
+fn read_document_at(
+    custom_state: Option<&Path>,
+    runtime: &Path,
+    stable: &Path,
+) -> Result<LoadedState, String> {
+    if let Some(path) = custom_state {
+        if let Ok(state) = read_state(path) {
+            return Ok(from_daemon_state(&state, path));
+        }
+        let content = fs::read_to_string(path)
+            .map_err(|e| format!("reading state from {}: {e}", path.display()))?;
+        return parse_document(&content, path)
+            .ok_or_else(|| format!("failed to parse state document from {}", path.display()));
+    }
+
+    if runtime.exists() {
+        if let Ok(state) = read_state(runtime) {
+            return Ok(from_daemon_state(&state, runtime));
+        }
+    }
+
+    if stable.exists() {
+        if let Ok(content) = fs::read_to_string(stable) {
+            if let Some(loaded) = parse_document(&content, stable) {
+                return Ok(loaded);
+            }
+        }
+    }
+
+    Err(format!("reading state from {}", runtime.display()))
+}
+
+/// The daemon rewrites its state on every refresh. A document older than
+/// `max_age_secs` means agent-meterd stopped, so every provider that still
+/// looks available is reported stale. Its numbers and `updated_at` are kept.
+fn mark_left_behind_state_stale(
+    loaded: &mut LoadedState,
+    now: DateTime<Utc>,
+    max_age_secs: Option<u64>,
+) {
+    let (Some(max_age), Some(written_at)) = (max_age_secs, loaded.written_at) else {
+        return;
+    };
+    let age = now.signed_duration_since(written_at).num_seconds();
+    if age <= i64::try_from(max_age).unwrap_or(i64::MAX) {
+        return;
+    }
+    for provider in &mut loaded.output.providers {
+        if provider.available {
+            provider.stale = true;
+        }
+    }
 }
 
 fn load_json_output_at(
     custom_state: Option<&Path>,
     runtime: &Path,
     stable: &Path,
+    now: DateTime<Utc>,
+    max_age_secs: Option<u64>,
 ) -> Result<JsonOutput, String> {
-    if let Some(path) = custom_state {
-        if let Ok(state) = read_state(path) {
-            return Ok(JsonOutput::from_state(&state));
-        }
-        let content = fs::read_to_string(path)
-            .map_err(|e| format!("reading state from {}: {e}", path.display()))?;
-        if let Ok(output) = serde_json::from_str::<JsonOutput>(&content) {
-            return Ok(output);
-        }
-        if let Ok(state) = serde_json::from_str::<AgentMeterState>(&content) {
-            return Ok(JsonOutput::from_state(&state));
-        }
-        return Err(format!(
-            "failed to parse state document from {}",
-            path.display()
-        ));
-    }
-
-    if runtime.exists() {
-        if let Ok(state) = read_state(runtime) {
-            return Ok(JsonOutput::from_state(&state));
-        }
-    }
-
-    if stable.exists() {
-        if let Ok(content) = fs::read_to_string(stable) {
-            if let Ok(output) = serde_json::from_str::<JsonOutput>(&content) {
-                return Ok(output);
-            }
-            if let Ok(state) = serde_json::from_str::<AgentMeterState>(&content) {
-                return Ok(JsonOutput::from_state(&state));
-            }
-        }
-    }
-
-    Err(format!("reading state from {}", runtime.display()))
+    let mut loaded = read_document_at(custom_state, runtime, stable)?;
+    mark_left_behind_state_stale(&mut loaded, now, max_age_secs);
+    Ok(loaded.output)
 }
 
 fn main() {
@@ -463,7 +571,7 @@ mod tests {
         // Write only stable state, leaving runtime absent.
         write_json_output(&stable, &state).unwrap();
 
-        let loaded = load_json_output_at(None, &runtime, &stable).unwrap();
+        let loaded = load_json_output_at(None, &runtime, &stable, Utc::now(), Some(600)).unwrap();
         assert_eq!(loaded.providers[0].provider, "muse");
         assert_eq!(loaded.providers[0].windows[0].remaining_percent, Some(92.0));
         assert!(loaded.providers[0].available);
@@ -595,6 +703,136 @@ mod tests {
         let mut output = codex_output();
         attach_forecasts(&mut output, &bad, now);
         assert!(output.providers[0].windows[0].forecast.is_none());
+    }
+
+    fn provider(id: &str, status: &str, percent: Option<f32>) -> ProviderState {
+        ProviderState {
+            id: id.into(),
+            label: id.into(),
+            icon: id.into(),
+            windows: vec![UsageWindow {
+                id: "weekly".into(),
+                label: "Weekly".into(),
+                remaining_percent: percent,
+                resets_at: None,
+                reset_label: None,
+            }],
+            status: status.into(),
+            detail: None,
+            usage_url: None,
+            reason: None,
+            updated_at: None,
+        }
+    }
+
+    fn set_mtime(path: &Path, when: DateTime<Utc>) {
+        let file = fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(std::time::SystemTime::from(when))
+            .unwrap();
+    }
+
+    #[test]
+    fn runtime_state_left_by_a_stopped_daemon_is_reported_stale() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = tmp.path().join("runtime").join("state.json");
+        let stable = tmp.path().join("state").join("state.json");
+        let written = Utc::now() - chrono::Duration::days(2);
+        let state = AgentMeterState {
+            version: STATE_VERSION,
+            generated_at: written,
+            providers: vec![
+                provider("codex", "fresh", Some(72.0)),
+                provider("grok", "unavailable", None),
+            ],
+        };
+        write_state(&runtime, &state).unwrap();
+        set_mtime(&runtime, written);
+
+        let loaded = load_json_output_at(None, &runtime, &stable, Utc::now(), Some(600)).unwrap();
+        let codex = &loaded.providers[0];
+        assert!(codex.available);
+        assert!(codex.stale, "a 2-day-old fresh reading must come out stale");
+        assert_eq!(codex.windows[0].remaining_percent, Some(72.0));
+        // Unavailable providers are never stale, per the documented schema.
+        assert!(!loaded.providers[1].available);
+        assert!(!loaded.providers[1].stale);
+
+        // Disabling the check (max age 0 -> None) keeps the daemon's status.
+        let unchecked = load_json_output_at(None, &runtime, &stable, Utc::now(), None).unwrap();
+        assert!(!unchecked.providers[0].stale);
+    }
+
+    #[test]
+    fn recent_runtime_state_is_not_marked_stale() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = tmp.path().join("runtime").join("state.json");
+        let stable = tmp.path().join("state").join("state.json");
+        let now = Utc::now();
+        let state = AgentMeterState {
+            version: STATE_VERSION,
+            generated_at: now - chrono::Duration::seconds(90),
+            providers: vec![provider("codex", "fresh", Some(72.0))],
+        };
+        write_state(&runtime, &state).unwrap();
+        set_mtime(&runtime, now - chrono::Duration::seconds(90));
+        let loaded = load_json_output_at(None, &runtime, &stable, now, Some(600)).unwrap();
+        assert!(!loaded.providers[0].stale);
+    }
+
+    #[test]
+    fn aged_stable_json_output_is_dated_by_file_mtime() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = tmp.path().join("runtime").join("state.json");
+        let stable = tmp
+            .path()
+            .join("state")
+            .join("agent-meter")
+            .join("state.json");
+        let state = AgentMeterState {
+            version: STATE_VERSION,
+            generated_at: Utc::now(),
+            providers: vec![provider("muse", "fresh", Some(92.0))],
+        };
+        write_json_output(&stable, &state).unwrap();
+        set_mtime(&stable, Utc::now() - chrono::Duration::hours(3));
+
+        let loaded = load_json_output_at(None, &runtime, &stable, Utc::now(), Some(600)).unwrap();
+        assert!(loaded.providers[0].available);
+        assert!(loaded.providers[0].stale);
+
+        // The same file passed with --state is checked the same way.
+        let custom =
+            load_json_output_at(Some(&stable), &runtime, &stable, Utc::now(), Some(600)).unwrap();
+        assert!(custom.providers[0].stale);
+    }
+
+    #[test]
+    fn state_max_age_follows_env_then_refresh_interval() {
+        assert_eq!(state_max_age_seconds_from(None, None), Some(600));
+        assert_eq!(
+            state_max_age_seconds_from(None, Some(r#"{"refresh_seconds": 900}"#.into())),
+            Some(2700)
+        );
+        assert_eq!(
+            state_max_age_seconds_from(None, Some(r#"{"refresh_seconds": 30}"#.into())),
+            Some(600)
+        );
+        assert_eq!(
+            state_max_age_seconds_from(None, Some("not json".into())),
+            Some(600)
+        );
+        assert_eq!(
+            state_max_age_seconds_from(Some("120".into()), None),
+            Some(120)
+        );
+        assert_eq!(state_max_age_seconds_from(Some("0".into()), None), None);
+        assert_eq!(
+            state_max_age_seconds_from(
+                Some("soon".into()),
+                Some(r#"{"refresh_seconds": 900}"#.into())
+            ),
+            Some(2700)
+        );
     }
 
     #[test]

@@ -187,6 +187,23 @@ def _read_lines_with_deadline(
         sel.close()
 
 
+def _codex_timeout_seconds() -> float:
+    """Stay inside agent-meterd's default 30s command timeout.
+
+    The daemon's clock starts before Python does, so an equal deadline lets the
+    daemon kill a hung ``codex app-server`` before this adapter can report its
+    own timeout. Bad values fall back to the default instead of crashing.
+    """
+    default = 20.0
+    try:
+        value = float(os.environ.get("AGENT_METER_CODEX_TIMEOUT", default))
+    except ValueError:
+        return default
+    if not math.isfinite(value) or value <= 0:
+        return default
+    return value
+
+
 def codex(timeout: float | None = None) -> dict[str, Any]:
     command = os.environ.get("AGENT_METER_CODEX_BIN", "codex")
     if not _cli_installed(command):
@@ -197,7 +214,7 @@ def codex(timeout: float | None = None) -> dict[str, Any]:
             f"{command} is not installed; install Codex and sign in to see usage.",
         )
     if timeout is None:
-        timeout = float(os.environ.get("AGENT_METER_CODEX_TIMEOUT", "30"))
+        timeout = _codex_timeout_seconds()
     deadline = time.monotonic() + timeout
     try:
         child = subprocess.Popen(
@@ -811,19 +828,33 @@ def agy() -> dict[str, Any]:
         )
 
 
-def _grok_max_age_seconds() -> float:
+def _env_positive_seconds(name: str, default: float) -> float:
+    """A positive, finite number of seconds from ``name``, else ``default``.
+
+    ``float()`` accepts ``nan``, ``inf`` and negatives. A ``nan`` or ``inf``
+    max age would make an old snapshot look fresh forever, and a ``nan``, zero
+    or negative timeout would end a refresh at once. Missing, blank,
+    non-numeric, non-finite and non-positive values all fall back.
+    """
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
     try:
-        return float(os.environ.get("AGENT_METER_GROK_MAX_AGE_SECONDS", "1800"))
+        value = float(raw)
     except ValueError:
-        return 1800.0
+        return default
+    if not math.isfinite(value) or value <= 0:
+        return default
+    return value
+
+
+def _grok_max_age_seconds() -> float:
+    return _env_positive_seconds("AGENT_METER_GROK_MAX_AGE_SECONDS", 1800.0)
 
 
 def _grok_refresh_timeout_seconds() -> float:
     """Stay inside agent-meterd's default 30s command timeout."""
-    try:
-        return float(os.environ.get("AGENT_METER_GROK_REFRESH_TIMEOUT_SECONDS", "20"))
-    except ValueError:
-        return 20.0
+    return _env_positive_seconds("AGENT_METER_GROK_REFRESH_TIMEOUT_SECONDS", 20.0)
 
 
 def _parse_utc(value: Any) -> dt.datetime | None:
@@ -1431,125 +1462,6 @@ def _number(value: Any) -> float | None:
     return number if math.isfinite(number) else None
 
 
-def normalize_copilot(payload: Any, allowance: float | None = None) -> dict[str, Any]:
-    """Normalize GitHub billing usage."""
-    used = None
-    unit = "AI credits"
-    # 1. Check for usageItems array from /settings/billing/usage
-    if isinstance(payload, dict) and "usageItems" in payload:
-        items = payload.get("usageItems") or []
-        copilot_items = [
-            item for item in items
-            if isinstance(item, dict) and (
-                "copilot" in str(item.get("product", "")).lower()
-                or "copilot" in str(item.get("sku", "")).lower()
-            )
-        ]
-        if copilot_items:
-            by_month: dict[str, float] = {}
-            undated = 0.0
-            for item in copilot_items:
-                date_str = str(item.get("date", ""))[:7]  # YYYY-MM
-                qty = next((value for key in ("grossQuantity", "quantity", "netQuantity")
-                            if (value := _number(item.get(key))) is not None), 0.0)
-                if date_str:
-                    by_month[date_str] = by_month.get(date_str, 0.0) + qty
-                else:
-                    undated += qty
-                if "request" in str(item.get("unitType", "")).lower() or \
-                        "request" in str(item.get("sku", "")).lower():
-                    unit = "premium requests"
-            if by_month:
-                latest_month = max(by_month.keys())
-                used = by_month[latest_month]
-            elif undated:
-                used = undated
-
-    # 2. Check for aggregate total_credits / used_credits in dict / list
-    if used is None:
-        candidates = payload if isinstance(payload, list) else [payload]
-        for item in candidates:
-            if not isinstance(item, dict):
-                continue
-            for key in ("total_credits", "total_premium_requests", "used_credits", "used"):
-                used = _number(item.get(key))
-                if used is not None:
-                    break
-            if used is None and isinstance(item.get("usage"), dict):
-                usage = item["usage"]
-                for key in ("total_credits", "total_premium_requests", "used_credits", "used"):
-                    used = _number(usage.get(key))
-                    if used is not None:
-                        break
-            if used is not None:
-                break
-
-    # 3. Check for generic usage rows
-    if used is None:
-        rows = payload.get("usage") if isinstance(payload, dict) else payload
-        if isinstance(rows, list):
-            quantities = []
-            for row in rows:
-                if not isinstance(row, dict):
-                    continue
-                value = next((_number(row.get(key)) for key in ("quantity", "credits", "premium_requests", "requests", "total") if _number(row.get(key)) is not None), None)
-                if value is not None:
-                    quantities.append(value)
-            if quantities:
-                used = sum(quantities)
-
-    if used is None:
-        raise ValueError("GitHub billing response has no credit usage")
-
-    if allowance is None:
-        return unavailable(
-            "copilot", "GitHub Copilot", "copilot",
-            f"GitHub reports {used:.1f} {unit} used this month. Set an explicit "
-            "allowance in ~/.config/agent-meter/copilot.json to calculate remaining usage.",
-        )
-    if allowance <= 0:
-        raise ValueError("Copilot allowance must be greater than zero")
-
-    remaining_percent = max(0.0, min(100.0, 100.0 - (used / allowance * 100.0)))
-    detail = f"{used:.1f} of {allowance:g} {unit} used this month"
-    return {
-        "id": "copilot",
-        "label": "GitHub Copilot",
-        "icon": "copilot",
-        "windows": [
-            {
-                "id": "monthly",
-                "label": "Monthly",
-                "remaining_percent": round(remaining_percent, 1),
-                "reset_label": "Reset unknown",
-            }
-        ],
-        "status": "fresh",
-        "detail": detail,
-        "usage_url": "https://github.com/settings/billing",
-    }
-
-
-def copilot_allowance() -> float | None:
-    raw = os.environ.get("AGENT_METER_COPILOT_ALLOWANCE")
-    if raw is None:
-        config_home = os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config"))
-        path = os.path.join(config_home, "agent-meter", "copilot.json")
-        try:
-            with open(path, encoding="utf-8") as stream:
-                value = json.load(stream).get("allowance")
-            if isinstance(value, (int, float)) and not isinstance(value, bool):
-                raw = str(value)
-        except (OSError, AttributeError, TypeError, ValueError, json.JSONDecodeError):
-            pass
-    if raw is None:
-        return None
-    allowance = float(raw)
-    if allowance <= 0:
-        raise ValueError("Copilot allowance must be greater than zero")
-    return allowance
-
-
 def normalize_copilot_quota(payload: Any, now: dt.datetime | None = None) -> dict[str, Any]:
     now = now or dt.datetime.now(dt.UTC)
     snapshots = payload.get("quotaSnapshots") if isinstance(payload, dict) else None
@@ -1676,31 +1588,16 @@ def uuid7() -> str:
 
 
 def _muse_max_age_seconds() -> float:
-    try:
-        return float(os.environ.get("AGENT_METER_MUSE_MAX_AGE_SECONDS", "1800"))
-    except ValueError:
-        return 1800.0
+    return _env_positive_seconds("AGENT_METER_MUSE_MAX_AGE_SECONDS", 1800.0)
 
 
 def _muse_timeout_seconds() -> float:
-    try:
-        return float(os.environ.get("AGENT_METER_MUSE_TIMEOUT", "20"))
-    except ValueError:
-        return 20.0
+    return _env_positive_seconds("AGENT_METER_MUSE_TIMEOUT", 20.0)
 
 
 def _muse_probe_timeout_seconds() -> float:
     """Probe deadline. ``AGENT_METER_MUSE_PROBE_TIMEOUT_SECONDS`` overrides the 120s default."""
-    raw = os.environ.get("AGENT_METER_MUSE_PROBE_TIMEOUT_SECONDS")
-    if raw is None or not raw.strip():
-        return _MUSE_PROBE_TIMEOUT_SECONDS
-    try:
-        value = float(raw)
-    except ValueError:
-        return _MUSE_PROBE_TIMEOUT_SECONDS
-    if value <= 0 or value != value or value == float("inf"):
-        return _MUSE_PROBE_TIMEOUT_SECONDS
-    return value
+    return _env_positive_seconds("AGENT_METER_MUSE_PROBE_TIMEOUT_SECONDS", _MUSE_PROBE_TIMEOUT_SECONDS)
 
 
 def _muse_state_dir() -> str:
