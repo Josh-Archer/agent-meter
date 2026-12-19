@@ -400,7 +400,7 @@ fn wait_events(inbox: Option<i32>, sources: Option<&SourceWatch>, timeout: StdDu
         thread::sleep(timeout);
         return false;
     }
-    let deadline = Instant::now() + timeout;
+    let deadline = instant_after(timeout);
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         let millis = i32::try_from(remaining.as_millis()).unwrap_or(i32::MAX);
@@ -645,13 +645,27 @@ fn effective_concurrency(config: &Config) -> usize {
     configured.max(1).min(config.sources.len())
 }
 
+/// Longest wait the daemon schedules: about ten years. Config values are
+/// `u64` seconds, and `Instant + Duration` panics on overflow, so anything
+/// longer is capped here instead of crashing the daemon.
+const MAX_SCHEDULE: StdDuration = StdDuration::from_secs(10 * 365 * 24 * 60 * 60);
+
+/// `Instant::now() + wait`, capped at `MAX_SCHEDULE` so a huge configured
+/// interval schedules a far-future instant instead of panicking.
+fn instant_after(wait: StdDuration) -> Instant {
+    let now = Instant::now();
+    now.checked_add(wait.min(MAX_SCHEDULE))
+        .or_else(|| now.checked_add(MAX_SCHEDULE))
+        .unwrap_or(now)
+}
+
 fn refresh_deadline_instant(config: &Config) -> Instant {
     let secs = if config.refresh_deadline_seconds == 0 {
         default_refresh_deadline_seconds()
     } else {
         config.refresh_deadline_seconds
     };
-    Instant::now() + StdDuration::from_secs(secs)
+    instant_after(StdDuration::from_secs(secs))
 }
 
 fn per_source_timeout(timeout_seconds: Option<u64>, config: &Config) -> StdDuration {
@@ -1654,7 +1668,7 @@ fn main() -> Result<()> {
             }
             if full_refresh {
                 did_refresh = true;
-                next_refresh = Instant::now() + StdDuration::from_secs(config.refresh_seconds);
+                next_refresh = instant_after(StdDuration::from_secs(config.refresh_seconds));
             }
         }
         if !args.watch && listener.is_none() {
@@ -1993,6 +2007,42 @@ mod tests {
         assert_eq!(provider.id, "test-provider");
         assert_eq!(provider.status, "fresh");
         assert!(provider.updated_at.is_some());
+    }
+
+    #[test]
+    fn instant_after_caps_out_of_range_waits_instead_of_panicking() {
+        let before = Instant::now();
+        let far = instant_after(StdDuration::from_secs(u64::MAX));
+        assert!(far > before + StdDuration::from_secs(365 * 24 * 60 * 60));
+        assert!(far <= Instant::now() + MAX_SCHEDULE);
+        assert!(instant_after(StdDuration::MAX) > before);
+
+        // Ordinary waits are not changed by the cap.
+        let short = instant_after(StdDuration::from_secs(60));
+        assert!(short >= before + StdDuration::from_secs(60));
+        assert!(short <= Instant::now() + StdDuration::from_secs(60));
+    }
+
+    #[test]
+    fn refresh_survives_huge_refresh_deadline_and_interval() {
+        // Issue #91: u64::MAX for either interval used to panic with
+        // "overflow when adding duration to instant".
+        let config: Config = serde_json::from_str(
+            r#"{
+                "refresh_seconds": 18446744073709551615,
+                "refresh_deadline_seconds": 18446744073709551615,
+                "sources": [{"kind": "command", "program": "sh",
+                             "args": ["-c", "echo not-json"]}]
+            }"#,
+        )
+        .unwrap();
+        assert!(refresh_deadline_instant(&config) > Instant::now());
+        let next = instant_after(StdDuration::from_secs(config.refresh_seconds));
+        assert!(next > Instant::now());
+
+        let state = refresh(&config);
+        assert_eq!(state.providers.len(), 1);
+        assert_eq!(state.providers[0].status, "unavailable");
     }
 
     #[test]
