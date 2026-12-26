@@ -142,6 +142,7 @@
         "cost_usd": {
           "type": ["number", "null"],
           "minimum": 0,
+          "maximum": 1000000000,
           "description": "USD cost for this model in the session so far. Null when the harness has no cost figure."
         },
         "cost_source": {

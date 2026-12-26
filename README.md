@@ -125,6 +125,22 @@ breaking changes are made.
 | `providers[].reason` | `string?` | Machine-readable cause when no quota sample exists, for example `cli_not_installed`. Absent for a normal reading, including a real 0% remaining. |
 | `providers[].windows[].forecast` | `object?` | Quota-exhaustion forecast (see below). Absent when forecasting is disabled or no history exists yet. |
 
+### A stopped daemon reads as stale
+
+`agent-meterd` rewrites both state files on every refresh, so `agent-meter
+--json` treats an old document as one left behind by a daemon that stopped
+(crash, stopped unit, or a reboot before the user service starts). If the
+document is older than the max age, every provider that is still `available`
+comes out with `stale: true` and keeps its last `remaining_percent` and
+`updated_at`. The runtime state is dated by `generated_at` or its file mtime,
+whichever is newer. The stable file and `--state` JSON output are dated by
+their file mtime.
+
+The max age is three refresh intervals (`refresh_seconds` in
+`$XDG_CONFIG_HOME/agent-meter/sources.json`, default 60), and never less than
+600 seconds. `AGENT_METER_STATE_MAX_AGE_SECONDS` overrides it; `0` turns the
+check off.
+
 ## Quota forecasting
 
 The daemon can keep a bounded, credential-free local usage history and
@@ -169,8 +185,11 @@ zero remaining, then compare against the provider's reset time:
 | `stale` | The newest observation is older than `stale_after_seconds`; no guess is made. |
 | `uncertain` | A trend exists but the linear fit is too noisy (R² < 0.5) to trust. |
 
-`agent-meter --json` attaches the forecast to each window when history is
-available:
+`agent-meter --json` attaches the forecast to each window when forecasting is
+enabled and history is available. It reads the same `forecast` section as the
+daemon (`enabled`, `history_path`, `stale_after_seconds`) from
+`$XDG_CONFIG_HOME/agent-meter/sources.json`, or from `--config <PATH>` when the
+daemon runs with a custom config:
 
 ```json
 {
@@ -300,7 +319,7 @@ and `session_id` do not contain `|`.
 | `started_at`, `ended_at`, `duration_ms` | RFC3339 or integer milliseconds, or `null`. |
 | `models` | The full model list for the session so far, at most 64 rows, one row per model id. |
 | `models[].input_tokens` and the other counts | Integer ≥ 0, or `null`. `input_tokens` excludes both cache fields. |
-| `cost_usd` | Non-negative USD, or `null`. |
+| `cost_usd` | Non-negative USD up to 1,000,000,000 per model row, or `null`. A larger value is rejected. |
 | `cost_source` | `harness` or `estimated` when `cost_usd` is a number. `none` when `cost_usd` is `null`. |
 | `dispatch_run_id` | Dispatch run id, or `null`. Not a path. |
 | `repo` | `owner/name` or a single segment, or `null`. |
@@ -647,6 +666,12 @@ opening a new session does not blank the meter. `agent-meterd --watch` watches
 `file` sources and republishes as soon as the helper rewrites `claude.json`;
 command adapters still run on `refresh_seconds`.
 
+The helper only writes when Claude Code runs, so the daemon dates a `file`
+source by the file's modification time and publishes it as `stale` once the
+file is older than the source's `max_age_seconds` (default 1800; `0` turns the
+age check off) or once any window's `resets_at` has passed. For example
+`{"kind": "file", "path": "...", "max_age_seconds": 3600}`.
+
 ### GitHub Copilot
 
 GitHub Copilot uses the official Copilot SDK's `account.getQuota` RPC. It reports
@@ -722,7 +747,9 @@ age or the ended period. A reset instant already in the past is omitted.
 You can tune the age boundary with `AGENT_METER_GROK_MAX_AGE_SECONDS`
 (default 1800) and the startup deadline with
 `AGENT_METER_GROK_REFRESH_TIMEOUT_SECONDS` (default 20, so it finishes inside
-the daemon's default command timeout). Override the CLI with
+the daemon's default command timeout). A blank, non-numeric, `nan`, `inf`,
+zero, or negative value for either one uses the default, so a bad value
+cannot make an old snapshot look fresh. Override the CLI with
 `AGENT_METER_GROK_BIN` (otherwise `grok` on `PATH`, then `~/.grok/bin/grok`).
 A log that still has no billing records after that attempt is `unavailable`.
 Stale means usage data needs refreshing, not that the saved Grok sign-in has
@@ -734,6 +761,10 @@ unavailable.
 Codex is implemented via its local app server (`codex app-server --stdio`). The
 adapter communicates over its JSON-RPC stdio protocol and requests
 `account/rateLimits/read`. It never reads private account APIs or stored tokens.
+`AGENT_METER_CODEX_TIMEOUT` sets the adapter's deadline in seconds (default 20,
+so it finishes inside the daemon's default command timeout and reports its own
+timeout detail); a non-numeric, non-finite, or non-positive value uses the
+default. Override the CLI with `AGENT_METER_CODEX_BIN`.
 Use a status exporter you control from the locally available `/status` endpoint
 or usage-dashboard information if you need an alternative source.
 
@@ -741,7 +772,9 @@ or usage-dashboard information if you need an alternative source.
 
 Agent Meter prefers the read-only `muse usage --json` command, available in
 Muse 1.4.15. Set `AGENT_METER_MUSE_BIN` to override the executable and
-`AGENT_METER_MUSE_TIMEOUT` to override its timeout (default 20 seconds).
+`AGENT_METER_MUSE_TIMEOUT` to override its timeout (default 20 seconds). Like
+`AGENT_METER_MUSE_MAX_AGE_SECONDS` and the probe timeout, a non-numeric,
+`nan`, `inf`, zero, or negative value uses the default.
 
 The command's JSON has `schemaVersion: 1` and an `allowance` object with
 `window`, `weekly`, and `asOfMs`. Each window supplies `usedPercent` and
