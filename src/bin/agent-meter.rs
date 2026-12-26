@@ -4,28 +4,38 @@ use chrono::{DateTime, Utc};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-fn load_json_output(custom_state: Option<&Path>) -> Result<JsonOutput, String> {
+fn load_json_output(
+    custom_state: Option<&Path>,
+    config_path: Option<&Path>,
+) -> Result<JsonOutput, String> {
     let mut output = load_json_output_inner(custom_state)?;
-    attach_forecasts(&mut output);
+    let config_path = config_path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(agent_meter::forecast::default_config_path);
+    attach_forecasts(&mut output, &config_path, Utc::now());
     Ok(output)
 }
 
 /// Best-effort: attach quota forecasts from the daemon's usage history when
-/// forecasting is enabled. A missing or unreadable history leaves the output
-/// unchanged.
-fn attach_forecasts(output: &mut JsonOutput) {
-    let path = agent_meter::forecast::default_history_path();
-    let Ok(history) = agent_meter::forecast::load_history(&path) else {
+/// forecasting is enabled in `sources.json`. Uses the same `forecast` section
+/// the daemon reads: the configured `history_path` and `stale_after_seconds`.
+/// A disabled or unreadable config, or a missing or unreadable history,
+/// leaves the output unchanged.
+fn attach_forecasts(output: &mut JsonOutput, config_path: &Path, now: chrono::DateTime<Utc>) {
+    let Ok(config) = agent_meter::forecast::load_forecast_config(config_path) else {
+        return;
+    };
+    if !config.enabled {
+        return;
+    }
+    let Ok(history) = agent_meter::forecast::load_history(&config.resolved_history_path()) else {
         return;
     };
     if history.windows.is_empty() {
         return;
     }
-    let forecasts = agent_meter::forecast::forecasts_for_json(
-        &history,
-        chrono::Utc::now(),
-        agent_meter::forecast::DEFAULT_STALE_AFTER_SECS,
-    );
+    let forecasts =
+        agent_meter::forecast::forecasts_for_json(&history, now, config.stale_after_seconds);
     output.attach_forecasts(&forecasts);
 }
 
@@ -206,8 +216,12 @@ fn main() {
             .windows(2)
             .find(|w| w[0] == "--state")
             .map(|w| PathBuf::from(&w[1]));
+        let config_path = args
+            .windows(2)
+            .find(|w| w[0] == "--config")
+            .map(|w| PathBuf::from(&w[1]));
 
-        match load_json_output(custom_state.as_deref()) {
+        match load_json_output(custom_state.as_deref(), config_path.as_deref()) {
             Ok(output) => {
                 println!("{}", serde_json::to_string_pretty(&output).unwrap());
             }
@@ -221,7 +235,7 @@ fn main() {
 
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "Usage: agent-meter [OPTIONS]\n       agent-meter usage --json [--since 24h] [--by harness|model|host]\n\nOptions:\n  --json          Output provider state as JSON to stdout\n  --state <PATH>  Read quota state from a custom path\n  -h, --help      Print help\n\nUsage events are not part of state.json. `agent-meter usage --json` reads the\nlocal usage store. --since accepts 24h, 7d, 30m, or an RFC3339 timestamp.\n--usage-dir overrides $XDG_STATE_HOME/agent-meter."
+            "Usage: agent-meter [OPTIONS]\n       agent-meter usage --json [--since 24h] [--by harness|model|host]\n\nOptions:\n  --json          Output provider state as JSON to stdout\n  --state <PATH>  Read quota state from a custom path\n  --config <PATH> Daemon config for forecasts (default $XDG_CONFIG_HOME/agent-meter/sources.json)\n  -h, --help      Print help\n\nUsage events are not part of state.json. `agent-meter usage --json` reads the\nlocal usage store. --since accepts 24h, 7d, 30m, or an RFC3339 timestamp.\n--usage-dir overrides $XDG_STATE_HOME/agent-meter."
         );
         return;
     }
@@ -516,7 +530,8 @@ mod tests {
             }],
         };
         write_state(&path, &state).unwrap();
-        let loaded = load_json_output(Some(&path)).unwrap();
+        let missing_config = tmp.path().join("no-sources.json");
+        let loaded = load_json_output(Some(&path), Some(&missing_config)).unwrap();
         assert_eq!(loaded.schema_version, 1);
         assert_eq!(loaded.providers[0].provider, "codex");
         assert_eq!(loaded.providers[0].windows[0].remaining_percent, Some(80.0));
@@ -561,6 +576,133 @@ mod tests {
         assert_eq!(loaded.providers[0].windows[0].remaining_percent, Some(92.0));
         assert!(loaded.providers[0].available);
         assert!(!loaded.providers[0].stale);
+    }
+
+    fn forecast_fixture(root: &Path, now: chrono::DateTime<Utc>, age_secs: i64) -> PathBuf {
+        use agent_meter::forecast::{UsageHistory, UsageObservation, HISTORY_VERSION};
+        let mut history = UsageHistory {
+            version: HISTORY_VERSION,
+            windows: Vec::new(),
+        };
+        let newest = now - chrono::Duration::seconds(age_secs);
+        for (i, remaining) in [80.0f32, 75.0, 70.0, 65.0].into_iter().enumerate() {
+            agent_meter::forecast::record_observation(
+                &mut history,
+                "codex",
+                "five_hour",
+                UsageObservation {
+                    observed_at: newest - chrono::Duration::seconds(600 * (3 - i as i64)),
+                    remaining_percent: remaining,
+                    resets_at: Some(now + chrono::Duration::hours(10)),
+                },
+                288,
+            );
+        }
+        let path = root.join("custom").join("usage-history.json");
+        agent_meter::forecast::save_history(&path, &history).unwrap();
+        path
+    }
+
+    fn codex_output() -> JsonOutput {
+        JsonOutput::from_state(&AgentMeterState {
+            version: STATE_VERSION,
+            generated_at: Utc::now(),
+            providers: vec![ProviderState {
+                id: "codex".into(),
+                label: "Codex".into(),
+                icon: "codex".into(),
+                windows: vec![UsageWindow {
+                    id: "five_hour".into(),
+                    label: "5 hours".into(),
+                    remaining_percent: Some(65.0),
+                    resets_at: None,
+                    reset_label: None,
+                }],
+                status: "fresh".into(),
+                detail: None,
+                usage_url: None,
+                reason: None,
+                updated_at: None,
+            }],
+        })
+    }
+
+    fn write_config(root: &Path, forecast: serde_json::Value) -> PathBuf {
+        let path = root.join("sources.json");
+        let doc = serde_json::json!({"refresh_seconds": 900, "forecast": forecast, "sources": []});
+        fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+        path
+    }
+
+    #[test]
+    fn forecasts_follow_configured_history_path_and_staleness() {
+        let tmp = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        // Newest observation is 20 minutes old: stale at the 600 s default,
+        // fresh under a configured 3600 s bound.
+        let history = forecast_fixture(tmp.path(), now, 1200);
+        let config = write_config(
+            tmp.path(),
+            serde_json::json!({
+                "enabled": true,
+                "stale_after_seconds": 3600,
+                "history_path": history,
+            }),
+        );
+        let mut output = codex_output();
+        attach_forecasts(&mut output, &config, now);
+        let forecast = output.providers[0].windows[0]
+            .forecast
+            .as_ref()
+            .expect("forecast from the configured history_path");
+        let value = serde_json::to_value(forecast).unwrap();
+        assert_eq!(value["status"], "ok");
+        assert_eq!(value["depleting"], true);
+        assert_eq!(value["observation_count"], 4);
+    }
+
+    #[test]
+    fn forecasts_use_default_staleness_when_unset() {
+        let tmp = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        let history = forecast_fixture(tmp.path(), now, 1200);
+        let config = write_config(
+            tmp.path(),
+            serde_json::json!({"enabled": true, "history_path": history}),
+        );
+        let mut output = codex_output();
+        attach_forecasts(&mut output, &config, now);
+        let value = serde_json::to_value(output.providers[0].windows[0].forecast.as_ref().unwrap())
+            .unwrap();
+        assert_eq!(value["status"], "stale");
+    }
+
+    #[test]
+    fn no_forecasts_when_forecasting_is_disabled_or_unconfigured() {
+        let tmp = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        let history = forecast_fixture(tmp.path(), now, 0);
+
+        // Explicitly disabled, even though history exists.
+        let config = write_config(
+            tmp.path(),
+            serde_json::json!({"enabled": false, "history_path": history}),
+        );
+        let mut output = codex_output();
+        attach_forecasts(&mut output, &config, now);
+        assert!(output.providers[0].windows[0].forecast.is_none());
+
+        // No sources.json: the daemon defaults to disabled.
+        let mut output = codex_output();
+        attach_forecasts(&mut output, &tmp.path().join("missing.json"), now);
+        assert!(output.providers[0].windows[0].forecast.is_none());
+
+        // Malformed forecast section: best-effort, no forecasts, no error.
+        let bad = tmp.path().join("bad.json");
+        fs::write(&bad, br#"{"forecast": {"enabled": "yes"}}"#).unwrap();
+        let mut output = codex_output();
+        attach_forecasts(&mut output, &bad, now);
+        assert!(output.providers[0].windows[0].forecast.is_none());
     }
 
     fn provider(id: &str, status: &str, percent: Option<f32>) -> ProviderState {
