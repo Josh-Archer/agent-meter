@@ -194,6 +194,79 @@ fn load_json_output_at(
     Ok(loaded.output)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum CliAction {
+    Help,
+    Json {
+        state: Option<PathBuf>,
+        config: Option<PathBuf>,
+    },
+    Gui,
+}
+
+fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
+    let mut json = false;
+    let mut help = false;
+    let mut custom_state = None;
+    let mut config_path = None;
+    let mut index = 0;
+
+    while index < args.len() {
+        let arg = &args[index];
+        match arg.as_str() {
+            "--json" => {
+                json = true;
+            }
+            "--help" | "-h" => {
+                help = true;
+            }
+            "--state" => {
+                index += 1;
+                let value = args
+                    .get(index)
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| "--state needs a value".to_string())?;
+                custom_state = Some(PathBuf::from(value));
+            }
+            "--config" => {
+                index += 1;
+                let value = args
+                    .get(index)
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| "--config needs a value".to_string())?;
+                config_path = Some(PathBuf::from(value));
+            }
+            other => {
+                if let Some(value) = other.strip_prefix("--state=") {
+                    if value.is_empty() {
+                        return Err("--state needs a value".to_string());
+                    }
+                    custom_state = Some(PathBuf::from(value));
+                } else if let Some(value) = other.strip_prefix("--config=") {
+                    if value.is_empty() {
+                        return Err("--config needs a value".to_string());
+                    }
+                    config_path = Some(PathBuf::from(value));
+                } else {
+                    return Err(format!("unknown argument {other}"));
+                }
+            }
+        }
+        index += 1;
+    }
+
+    if help {
+        return Ok(CliAction::Help);
+    }
+    if json {
+        return Ok(CliAction::Json {
+            state: custom_state,
+            config: config_path,
+        });
+    }
+    Ok(CliAction::Gui)
+}
+
 fn main() {
     // `usage` is a separate document from quota state. Handle it before the
     // quota --json path and before GTK, including `agent-meter usage --json`.
@@ -211,36 +284,31 @@ fn main() {
         return;
     }
 
-    if args.iter().any(|a| a == "--json") {
-        let custom_state = args
-            .windows(2)
-            .find(|w| w[0] == "--state")
-            .map(|w| PathBuf::from(&w[1]));
-        let config_path = args
-            .windows(2)
-            .find(|w| w[0] == "--config")
-            .map(|w| PathBuf::from(&w[1]));
-
-        match load_json_output(custom_state.as_deref(), config_path.as_deref()) {
-            Ok(output) => {
-                println!("{}", serde_json::to_string_pretty(&output).unwrap());
-            }
-            Err(err) => {
-                eprintln!("agent-meter: {err}");
-                std::process::exit(1);
+    match parse_cli_args(&args[1..]) {
+        Ok(CliAction::Json { state, config }) => {
+            match load_json_output(state.as_deref(), config.as_deref()) {
+                Ok(output) => {
+                    println!("{}", serde_json::to_string_pretty(&output).unwrap());
+                }
+                Err(err) => {
+                    eprintln!("agent-meter: {err}");
+                    std::process::exit(1);
+                }
             }
         }
-        return;
+        Ok(CliAction::Help) => {
+            println!(
+                "Usage: agent-meter [OPTIONS]\n       agent-meter usage --json [--since 24h] [--by harness|model|host]\n\nOptions:\n  --json          Output provider state as JSON to stdout\n  --state <PATH>  Read quota state from a custom path\n  --config <PATH> Daemon config for forecasts (default $XDG_CONFIG_HOME/agent-meter/sources.json)\n  -h, --help      Print help\n\nUsage events are not part of state.json. `agent-meter usage --json` reads the\nlocal usage store. --since accepts 24h, 7d, 30m, or an RFC3339 timestamp.\n--usage-dir overrides $XDG_STATE_HOME/agent-meter."
+            );
+        }
+        Ok(CliAction::Gui) => {
+            gui_main();
+        }
+        Err(err) => {
+            eprintln!("agent-meter: {err}");
+            std::process::exit(1);
+        }
     }
-
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!(
-            "Usage: agent-meter [OPTIONS]\n       agent-meter usage --json [--since 24h] [--by harness|model|host]\n\nOptions:\n  --json          Output provider state as JSON to stdout\n  --state <PATH>  Read quota state from a custom path\n  --config <PATH> Daemon config for forecasts (default $XDG_CONFIG_HOME/agent-meter/sources.json)\n  -h, --help      Print help\n\nUsage events are not part of state.json. `agent-meter usage --json` reads the\nlocal usage store. --since accepts 24h, 7d, 30m, or an RFC3339 timestamp.\n--usage-dir overrides $XDG_STATE_HOME/agent-meter."
-        );
-        return;
-    }
-
-    gui_main();
 }
 
 #[cfg(feature = "desktop")]
@@ -894,5 +962,99 @@ mod tests {
         assert_eq!(report.totals.input_tokens, Some(1200));
         assert_eq!(report.groups[0].key, "claude");
         assert!(!root.join("state.json").exists());
+    }
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_string()).collect()
+    }
+
+    #[test]
+    fn parse_cli_args_supports_json_state_and_config_forms() {
+        assert_eq!(
+            parse_cli_args(&s(&["--json"])),
+            Ok(CliAction::Json {
+                state: None,
+                config: None,
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&s(&["--json", "--state", "/tmp/state.json"])),
+            Ok(CliAction::Json {
+                state: Some(PathBuf::from("/tmp/state.json")),
+                config: None,
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&s(&["--json", "--state=/tmp/state.json"])),
+            Ok(CliAction::Json {
+                state: Some(PathBuf::from("/tmp/state.json")),
+                config: None,
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&s(&["--state=/tmp/state.json", "--json"])),
+            Ok(CliAction::Json {
+                state: Some(PathBuf::from("/tmp/state.json")),
+                config: None,
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&s(&["--json", "--config", "/tmp/sources.json"])),
+            Ok(CliAction::Json {
+                state: None,
+                config: Some(PathBuf::from("/tmp/sources.json")),
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&s(&[
+                "--json",
+                "--state=/tmp/state.json",
+                "--config=/tmp/sources.json"
+            ])),
+            Ok(CliAction::Json {
+                state: Some(PathBuf::from("/tmp/state.json")),
+                config: Some(PathBuf::from("/tmp/sources.json")),
+            })
+        );
+    }
+
+    #[test]
+    fn parse_cli_args_supports_help_and_default_gui() {
+        assert_eq!(parse_cli_args(&s(&[])), Ok(CliAction::Gui));
+        assert_eq!(parse_cli_args(&s(&["--help"])), Ok(CliAction::Help));
+        assert_eq!(parse_cli_args(&s(&["-h"])), Ok(CliAction::Help));
+    }
+
+    #[test]
+    fn parse_cli_args_rejects_missing_or_empty_values_and_unknown_flags() {
+        let missing = parse_cli_args(&s(&["--json", "--state"])).unwrap_err();
+        assert!(missing.contains("--state"), "got: {missing}");
+
+        let empty_eq = parse_cli_args(&s(&["--json", "--state="])).unwrap_err();
+        assert!(empty_eq.contains("--state"), "got: {empty_eq}");
+
+        let empty_arg = parse_cli_args(&s(&["--json", "--state", ""])).unwrap_err();
+        assert!(empty_arg.contains("--state"), "got: {empty_arg}");
+
+        let missing_cfg = parse_cli_args(&s(&["--json", "--config"])).unwrap_err();
+        assert!(missing_cfg.contains("--config"), "got: {missing_cfg}");
+
+        let empty_cfg_eq = parse_cli_args(&s(&["--json", "--config="])).unwrap_err();
+        assert!(empty_cfg_eq.contains("--config"), "got: {empty_cfg_eq}");
+
+        let empty_cfg_arg = parse_cli_args(&s(&["--json", "--config", ""])).unwrap_err();
+        assert!(empty_cfg_arg.contains("--config"), "got: {empty_cfg_arg}");
+
+        let unknown = parse_cli_args(&s(&["--json", "--bogus"])).unwrap_err();
+        assert!(
+            unknown.contains("unknown argument --bogus"),
+            "got: {unknown}"
+        );
+
+        let unknown_top = parse_cli_args(&s(&["--bogus"])).unwrap_err();
+        assert!(
+            unknown_top.contains("unknown argument --bogus"),
+            "got: {unknown_top}"
+        );
     }
 }
