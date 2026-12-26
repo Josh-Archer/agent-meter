@@ -350,6 +350,29 @@ def test_codex_timeout_stays_inside_daemon_timeout() -> None:
             os.environ["AGENT_METER_CODEX_TIMEOUT"] = previous
 
 
+def test_reset_sentinels_are_not_1970_resets() -> None:
+    """Bools, zero, negative and non-finite resets mean "no reset" (#89)."""
+    for sentinel in (True, False, 0, 0.0, -1, -1_788_000_000, "0", "-5", "nan", "inf",
+                     float("nan"), float("inf"), float("-inf")):
+        assert adapter.reset_label(sentinel) == (None, None), sentinel
+    # Real epochs in seconds, milliseconds and numeric strings still parse.
+    assert adapter.reset_label(1_788_000_000)[0] == "2026-08-29T10:40:00Z"
+    assert adapter.reset_label(1_788_000_000_000)[0] == "2026-08-29T10:40:00Z"
+    assert adapter.reset_label("1788000000")[0] == "2026-08-29T10:40:00Z"
+
+    codex = adapter.normalize_codex({"rateLimits": {
+        "primary": {"usedPercent": 10, "windowDurationMins": 300, "resetsAt": 0},
+        "secondary": {"usedPercent": 20, "windowDurationMins": 10_080, "resetsAt": True},
+    }})
+    agy = adapter.agy_window("Gemini Models", {"window": "5h", "remaining_pct": 50, "reset_time": True})
+    claude = adapter.claude_window("five_hour", "5 hours", {"used_percentage": 10, "resets_at": -1})
+    for window in [*codex["windows"], agy, claude]:
+        assert "resets_at" not in window, window
+        assert "1969" not in str(window.get("reset_label")), window
+        assert "1970" not in str(window.get("reset_label")), window
+    assert [w["remaining_percent"] for w in codex["windows"]] == [90.0, 80.0]
+
+
 def test_copilot_reset_validity() -> None:
     now = adapter.dt.datetime(2026, 9, 11, tzinfo=adapter.dt.UTC)
     for reset in (None, "invalid", "2026-09-10T00:00:00Z", "2026-09-11T00:00:00Z", "2026-10-01T00:00:00Z"):
@@ -2898,6 +2921,7 @@ def test_failing_adapter_and_real_zero_all_providers() -> None:
 if __name__ == "__main__":
     test_reset_calendar_and_timezone()
     test_codex_timeout_stays_inside_daemon_timeout()
+    test_reset_sentinels_are_not_1970_resets()
     test_copilot_reset_validity()
     test_codex()
     test_codex_rejects_non_numeric_used_percent()
