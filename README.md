@@ -137,8 +137,8 @@ whichever is newer. The stable file and `--state` JSON output are dated by
 their file mtime.
 
 The max age is three refresh intervals (`refresh_seconds` in
-`$XDG_CONFIG_HOME/agent-meter/sources.json`, default 60), and never less than
-600 seconds. `AGENT_METER_STATE_MAX_AGE_SECONDS` overrides it; `0` turns the
+`$XDG_CONFIG_HOME/agent-meter/sources.json`, or in the file passed with
+`--config <PATH>`; default 60), and never less than 600 seconds. `AGENT_METER_STATE_MAX_AGE_SECONDS` overrides it; `0` turns the
 check off.
 
 ## Quota forecasting

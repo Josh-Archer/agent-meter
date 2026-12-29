@@ -8,10 +8,10 @@ fn load_json_output(
     custom_state: Option<&Path>,
     config_path: Option<&Path>,
 ) -> Result<JsonOutput, String> {
-    let mut output = load_json_output_inner(custom_state)?;
     let config_path = config_path
         .map(Path::to_path_buf)
-        .unwrap_or_else(agent_meter::forecast::default_config_path);
+        .unwrap_or_else(sources_config_path);
+    let mut output = load_json_output_inner(custom_state, &config_path)?;
     attach_forecasts(&mut output, &config_path, Utc::now());
     Ok(output)
 }
@@ -39,10 +39,13 @@ fn attach_forecasts(output: &mut JsonOutput, config_path: &Path, now: chrono::Da
     output.attach_forecasts(&forecasts);
 }
 
-fn load_json_output_inner(custom_state: Option<&Path>) -> Result<JsonOutput, String> {
+fn load_json_output_inner(
+    custom_state: Option<&Path>,
+    config_path: &Path,
+) -> Result<JsonOutput, String> {
     let max_age = state_max_age_seconds_from(
         std::env::var("AGENT_METER_STATE_MAX_AGE_SECONDS").ok(),
-        fs::read_to_string(sources_config_path()).ok(),
+        fs::read_to_string(config_path).ok(),
     );
     load_json_output_at(
         custom_state,
@@ -298,7 +301,7 @@ fn main() {
         }
         Ok(CliAction::Help) => {
             println!(
-                "Usage: agent-meter [OPTIONS]\n       agent-meter usage --json [--since 24h] [--by harness|model|host]\n\nOptions:\n  --json          Output provider state as JSON to stdout\n  --state <PATH>  Read quota state from a custom path\n  --config <PATH> Daemon config for forecasts (default $XDG_CONFIG_HOME/agent-meter/sources.json)\n  -h, --help      Print help\n\nUsage events are not part of state.json. `agent-meter usage --json` reads the\nlocal usage store. --since accepts 24h, 7d, 30m, or an RFC3339 timestamp.\n--usage-dir overrides $XDG_STATE_HOME/agent-meter."
+                "Usage: agent-meter [OPTIONS]\n       agent-meter usage --json [--since 24h] [--by harness|model|host]\n\nOptions:\n  --json          Output provider state as JSON to stdout\n  --state <PATH>  Read quota state from a custom path\n  --config <PATH> Daemon config for forecasts and staleness (default $XDG_CONFIG_HOME/agent-meter/sources.json)\n  -h, --help      Print help\n\nUsage events are not part of state.json. `agent-meter usage --json` reads the\nlocal usage store. --since accepts 24h, 7d, 30m, or an RFC3339 timestamp.\n--usage-dir overrides $XDG_STATE_HOME/agent-meter."
             );
         }
         Ok(CliAction::Gui) => {
