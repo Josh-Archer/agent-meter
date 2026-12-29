@@ -2523,6 +2523,99 @@ Path({str(marker)!r}).write_text("ran", encoding="utf-8")
     assert "minutes old" in state["detail"]
 
 
+def _assert_refresh_descendant_stopped(pid: int) -> None:
+    # A killed orphan can briefly remain as a zombie before PID 1 reaps it.
+    deadline = time.monotonic() + 4
+    while time.monotonic() < deadline:
+        try:
+            state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+        except FileNotFoundError:
+            return
+        if state == "Z":
+            return
+        time.sleep(0.05)
+    raise AssertionError(f"Refresh descendant {pid} was not stopped")
+
+
+def _grok_orphan_fixture(detached: bool, use_scope: bool) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        stub = root / "grok"
+        pid_file = root / "descendant.pid"
+        log_path = root / "unified.jsonl"
+        # Child ignores TERM and the original CLI launcher exits before the
+        # adapter can read a billing record. A detached child additionally
+        # escapes the launcher's process group, but not its systemd scope.
+        child = f"import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60) # {root}"
+        _write_grok_refresh_stub(stub, f"""
+import os, subprocess, sys, time
+from pathlib import Path
+child = subprocess.Popen([sys.executable, "-c", {child!r}], start_new_session={detached!r})
+Path({str(pid_file)!r}).write_text(str(child.pid), encoding="utf-8")
+time.sleep(0.3)
+""")
+        from contextlib import nullcontext
+        command_patch = nullcontext() if use_scope else patch.object(
+            adapter, "_grok_refresh_command", return_value=([str(stub), "--no-alt-screen"], None)
+        )
+        with command_patch, patched_env({
+            "AGENT_METER_GROK_BIN": str(stub),
+            "AGENT_METER_GROK_REFRESH_CWD": str(root / "refresh-cwd"),
+            "GROK_HOME": str(root / "grok-home"),
+            "AGENT_METER_GROK_REFRESH_TIMEOUT_SECONDS": "3",
+        }):
+            try:
+                assert adapter._refresh_grok_billing_snapshot_status(str(log_path), None) == (False, False)
+                assert pid_file.is_file(), "synthetic refresh never launched"
+                _assert_refresh_descendant_stopped(int(pid_file.read_text()))
+            finally:
+                # Bound the synthetic fixture even if an assertion fails.
+                if pid_file.is_file():
+                    try:
+                        fd = os.pidfd_open(int(pid_file.read_text()))
+                    except (AttributeError, ProcessLookupError):
+                        pass
+                    else:
+                        try:
+                            import signal
+                            pid = int(pid_file.read_text())
+                            args = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+                            if child.encode() in args:
+                                signal.pidfd_send_signal(fd, signal.SIGKILL)
+                        except (ProcessLookupError, FileNotFoundError):
+                            pass
+                        finally:
+                            os.close(fd)
+
+
+def test_grok_group_cleanup_after_launcher_exit() -> None:
+    if sys.platform.startswith("linux"):
+        _grok_orphan_fixture(detached=False, use_scope=False)
+
+
+def test_grok_scope_cleanup_detached_child() -> None:
+    # CI containers may have no user systemd manager. Local desktop integration
+    # exercises the actual transient scope and detached-child termination.
+    if not sys.platform.startswith("linux"):
+        return
+    _, scope = adapter._grok_refresh_command("/bin/true", 3)
+    if scope is not None:
+        _grok_orphan_fixture(detached=True, use_scope=True)
+
+
+def test_grok_scope_command_is_unique_and_bounded() -> None:
+    with patch.object(adapter.sys, "platform", "linux"), patch.object(
+        adapter.shutil, "which", side_effect=lambda name: "/usr/bin/" + name
+    ), patch.object(adapter.os.path, "exists", return_value=True):
+        command, scope = adapter._grok_refresh_command("/tmp/fake-grok", 20)
+        _, other_scope = adapter._grok_refresh_command("/tmp/fake-grok", 20)
+    assert scope != other_scope and scope.startswith("agent-meter-grok-refresh-")
+    assert command[-3:] == ["--", "/tmp/fake-grok", "--no-alt-screen"]
+    assert f"--unit={scope}" in command
+    assert "--property=RuntimeMaxSec=25s" in command
+    assert "--property=KillMode=control-group" in command
+
+
 def test_grok_log_used_when_omp_missing() -> None:
     """OMP missing must not block the Grok Build log path."""
     now = adapter.dt.datetime(2026, 10, 9, 22, 50, tzinfo=adapter.dt.UTC)
@@ -2973,6 +3066,9 @@ if __name__ == "__main__":
     test_grok_refreshes_ended_period_snapshot()
     test_grok_does_not_start_cli_when_snapshot_is_fresh()
     test_grok_stays_stale_when_refresh_appends_nothing()
+    test_grok_group_cleanup_after_launcher_exit()
+    test_grok_scope_cleanup_detached_child()
+    test_grok_scope_command_is_unique_and_bounded()
     test_grok_log_used_when_omp_missing()
     test_copilot_quota_sample_has_no_trustworthy_reset()
     test_muse_usage_command_success()

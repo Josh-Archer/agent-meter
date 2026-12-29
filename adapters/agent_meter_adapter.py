@@ -24,6 +24,7 @@ import tempfile
 import termios
 import time
 import urllib.parse
+import uuid
 from typing import Any
 
 
@@ -1126,24 +1127,77 @@ def _remove_refresh_session(cwd: str) -> None:
     shutil.rmtree(target, ignore_errors=True)
 
 
+def _grok_refresh_command(binary: str, timeout: float) -> tuple[list[str], str | None]:
+    """Contain every refresh descendant, even if it starts a new session.
+
+    The installed meter runs under the user systemd manager. A transient scope
+    is private to this invocation, and its runtime cap also covers an adapter
+    killed by its outer command timeout. No project session is targeted.
+    """
+    command = [binary, "--no-alt-screen"]
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    runner = shutil.which("systemd-run")
+    control = shutil.which("systemctl")
+    if not (sys.platform.startswith("linux") and runner and control
+            and os.path.exists(os.path.join(runtime_dir, "bus"))):
+        return command, None
+    scope = f"agent-meter-grok-refresh-{uuid.uuid4().hex}.scope"
+    # The adapter's normal deadline is shorter than this independent safety cap.
+    limit = math.ceil(timeout) + 5
+    return [
+        runner, "--user", "--scope", "--quiet", "--collect", f"--unit={scope}",
+        f"--property=RuntimeMaxSec={limit}s", "--property=TimeoutStopSec=2s",
+        "--property=KillMode=control-group", "--", *command,
+    ], scope
+
+
+def _child_exited(proc: subprocess.Popen[bytes]) -> bool:
+    """Observe exit without reaping the process-group leader before cleanup."""
+    if proc.returncode is not None:
+        return True
+    try:
+        return os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+    except ChildProcessError:
+        return proc.poll() is not None
+    except (AttributeError, NotImplementedError):
+        return proc.poll() is not None
+
+
 def _terminate_process_group(proc: subprocess.Popen[bytes]) -> None:
-    if proc.poll() is not None:
+    # The leader is observed with WNOWAIT above. Keep its PID reserved until
+    # the group has been signalled, including when the launcher exits first.
+    if proc.returncode is not None:
         return
     try:
         os.killpg(proc.pid, signal.SIGTERM)
-    except (OSError, ProcessLookupError):
-        proc.kill()
+        # A descendant can ignore SIGTERM even when its launcher already exited.
+        time.sleep(0.2)
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except OSError:
+        if not _child_exited(proc):
+            proc.kill()
     try:
         proc.wait(timeout=2)
     except subprocess.TimeoutExpired:
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (OSError, ProcessLookupError):
             proc.kill()
-        try:
             proc.wait(timeout=2)
-        except subprocess.TimeoutExpired:
+        except (ProcessLookupError, subprocess.TimeoutExpired):
             pass
+
+
+def _stop_grok_refresh_scope(scope: str) -> None:
+    """Stop only the scope we created; a runtime cap is the fail-safe."""
+    try:
+        subprocess.run(
+            ["systemctl", "--user", "stop", scope],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, timeout=5, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
 
 
 def _set_pty_size(fd: int) -> None:
@@ -1202,8 +1256,9 @@ def _refresh_grok_billing_snapshot_status(log_path: str, previous: dt.datetime |
     Grok writes ``billing: fetched credits config`` during session startup.
     ``grok usage`` on the shell route does not. The CLI is started on a
     private PTY, watched until a newer usable snapshot is appended or the
-    deadline passes, then its process group is stopped. Stdout and stderr
-    stay on that PTY and are discarded. Auth files are not read.
+    deadline passes, then its private systemd scope (when available) and
+    process group are stopped. Stdout and stderr stay on that PTY and are
+    discarded. Auth files are not read.
     """
     binary = _grok_bin()
     if not binary or not _cli_installed(binary):
@@ -1214,6 +1269,7 @@ def _refresh_grok_billing_snapshot_status(log_path: str, previous: dt.datetime |
     slave: int | None = None
     proc: subprocess.Popen[bytes] | None = None
     timed_out = False
+    scope: str | None = None
     try:
         cwd = _grok_refresh_cwd()
         try:
@@ -1228,8 +1284,9 @@ def _refresh_grok_billing_snapshot_status(log_path: str, previous: dt.datetime |
         bin_dir = os.path.dirname(os.path.abspath(binary))
         if bin_dir:
             environment["PATH"] = f"{bin_dir}:{environment.get('PATH', '')}"
+        command, scope = _grok_refresh_command(binary, timeout)
         proc = subprocess.Popen(
-            [binary, "--no-alt-screen"],
+            command,
             stdin=slave,
             stdout=slave,
             stderr=slave,
@@ -1248,7 +1305,7 @@ def _refresh_grok_billing_snapshot_status(log_path: str, previous: dt.datetime |
                 observed, offset = _read_appended_billing(log_path, offset)
                 if observed is not None and (previous is None or observed > previous):
                     return True, False
-                if proc.poll() is not None:
+                if _child_exited(proc):
                     break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -1267,7 +1324,7 @@ def _refresh_grok_billing_snapshot_status(log_path: str, previous: dt.datetime |
                 if pty_closed:
                     time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
             else:
-                timed_out = proc.poll() is None
+                timed_out = not _child_exited(proc)
         finally:
             selector.close()
         observed, _offset = _read_appended_billing(log_path, offset)
@@ -1285,8 +1342,12 @@ def _refresh_grok_billing_snapshot_status(log_path: str, previous: dt.datetime |
                 os.close(slave)
             except OSError:
                 pass
-        if proc is not None:
-            _terminate_process_group(proc)
+        try:
+            if proc is not None:
+                _terminate_process_group(proc)
+        finally:
+            if scope is not None:
+                _stop_grok_refresh_scope(scope)
         if master is not None:
             try:
                 os.close(master)
